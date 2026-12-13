@@ -1,18 +1,17 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["numpy"]
+# dependencies = ["numpy", "rectpack"]
 # [tool.orcaslicer.plugin]
 # name = "Orca Mechanical Parts Studio"
-# description = "100% offline parametric mechanical & functional parts studio for OrcaSlicer 2.5+: Printable Springs (Wave & Helical), Hose/Vacuum Adapters & Funnels, Washers/Spacers/Bushings (Batch 1-16x), Cable Strain Relief & P-Clips, Reinforced L-Brackets, and Print-in-Place Hinges."
+# description = "100% offline 13-studio mechanical parts generator for OrcaSlicer 2.5+ (numpy + rectpack): PIP Planetary Gears, GT2/HTD Timing Pulleys, Rack & Pinion, PIP Roller Bearings, Spur Gears, Springs, Hose Adapters, Spacers, Cable Clips, L-Brackets, PIP Hinges, Knobs & Pipe Clamps."
 # author = "sevenlabs3d"
-# version = "1.0.0"
+# version = "1.2.0"
 # ///
 """
-Orca Mechanical Parts Studio — v1.0.0 (by sevenlabs3d)
+Orca Mechanical Parts Studio — v1.2.0 (by sevenlabs3d)
 
 100% Offline Parametric Mechanical & Functional Parts Studio for OrcaSlicer 2.5+.
-Pure Python + NumPy watertight .3MF & binary .STL engine.
-Zero external dependencies beyond NumPy, zero network calls, zero external processes, strictly Low risk.
+13 watertight mechanical studios powered by NumPy + rectpack (0 open edges, strictly Low risk).
 """
 import base64
 import io
@@ -36,7 +35,12 @@ try:
 except ImportError:
     np = None
 
-PLUGIN_VERSION = "1.0.0"
+try:
+    from rectpack import newPacker as _rp_new_packer  # type: ignore
+except ImportError:
+    _rp_new_packer = None  # type: ignore
+
+PLUGIN_VERSION = "1.2.0"
 PLUGIN_NAME = "Orca Mechanical Parts Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
@@ -396,6 +400,23 @@ class MeshBuilder:
         if not self._chunks:
             return np.zeros((0, 3, 3), dtype=np.float32)
         return np.concatenate(self._chunks, axis=0)
+
+    def count_open_edges(self) -> int:
+        arr = self.build_array()
+        if len(arr) == 0:
+            return 0
+        edge_counts: Dict[Tuple[Tuple[int, int, int], Tuple[int, int, int]], int] = {}
+        for tri in arr:
+            pts = [
+                (int(round(float(tri[i][0]) * 1000)), int(round(float(tri[i][1]) * 1000)), int(round(float(tri[i][2]) * 1000)))
+                for i in range(3)
+            ]
+            for a, b in ((pts[0], pts[1]), (pts[1], pts[2]), (pts[2], pts[0])):
+                if a == b:
+                    continue
+                key = (a, b) if a < b else (b, a)
+                edge_counts[key] = edge_counts.get(key, 0) + 1
+        return sum(1 for c in edge_counts.values() if c % 2 != 0)
 
     def metrics(self) -> Dict[str, Any]:
         tris = self.build_array()
@@ -906,9 +927,459 @@ class MechanicalPartsEngine:
         return [(f"PIP_Hinge_{int(ln)}mm_{nk}k", mb, (0.0, 0.0, 0.0))], m
 
 
+
+    @staticmethod
+    def _make_gear_ring(teeth: int, module_mm: float, phase_rad: float = 0.0) -> List[Pt2]:
+        z = max(8, min(64, int(teeth)))
+        m = max(0.8, min(5.0, float(module_mm)))
+        rp = 0.5 * m * z
+        ra = rp + 0.95 * m
+        rd = max(2.2, rp - 1.18 * m)
+        pts: List[Pt2] = []
+        pitch_ang = 2.0 * math.pi / z
+        for i in range(z):
+            a0 = i * pitch_ang + phase_rad
+            for frac, r in ((0.08, rd), (0.24, ra), (0.46, ra), (0.62, rd)):
+                a = a0 + frac * pitch_ang
+                pts.append((r * math.cos(a), r * math.sin(a)))
+        return pts
+
+    @staticmethod
+    def _make_bore_hole(bore_dia: float, bore_type: str) -> List[Pt2]:
+        r = max(1.0, float(bore_dia) * 0.5)
+        if bore_type == "hex":
+            rh = r / math.cos(math.pi / 6.0)
+            return [(rh * math.cos(i * math.pi / 3.0), rh * math.sin(i * math.pi / 3.0)) for i in range(6)]
+        pts: List[Pt2] = []
+        segs = 28
+        for i in range(segs):
+            a = 2.0 * math.pi * i / segs
+            x, y = r * math.cos(a), r * math.sin(a)
+            if bore_type == "d_shaft" and x > r * 0.78:
+                x = r * 0.78
+            pts.append((x, y))
+        return pts
+
+    @classmethod
+    def build_spur_gear(
+        cls,
+        teeth: int = 20,
+        module_mm: float = 2.0,
+        thick_mm: float = 8.0,
+        bore_dia_mm: float = 6.0,
+        bore_type: str = "round",
+        pair_mode: bool = True,
+        teeth2: int = 12,
+    ) -> Tuple[List[Tuple[str, MeshBuilder, Tuple[float, float, float]]], Dict[str, Any]]:
+        """Studio 7: Watertight Spur Gear (Round/D-Shaft/Hex bore) + optional Meshed Gear Pair."""
+        z1 = max(8, min(60, int(teeth)))
+        m = max(1.0, min(4.0, float(module_mm)))
+        th = max(3.0, min(40.0, float(thick_mm)))
+        mb1 = MeshBuilder()
+        outer1 = cls._make_gear_ring(z1, m, 0.0)
+        hole1 = cls._make_bore_hole(bore_dia_mm, bore_type) if bore_dia_mm >= 2.0 else None
+        mb1.add_polygon_prism(outer1, 0.0, th, [hole1] if hole1 else None)
+        parts: List[Tuple[str, MeshBuilder, Tuple[float, float, float]]] = [(f"SpurGear_Z{z1}_M{m:.1f}", mb1, (0.0, 0.0, 0.0))]
+        tot_tris = mb1.metrics()["triangles"]
+        tot_vol = mb1.metrics()["volume_cm3"]
+        if pair_mode:
+            z2 = max(8, min(60, int(teeth2)))
+            mb2 = MeshBuilder()
+            outer2 = cls._make_gear_ring(z2, m, math.pi / z2)
+            hole2 = cls._make_bore_hole(bore_dia_mm, bore_type) if bore_dia_mm >= 2.0 else None
+            mb2.add_polygon_prism(outer2, 0.0, th, [hole2] if hole2 else None)
+            cd = 0.5 * m * (z1 + z2) + 0.35
+            parts.append((f"SpurGear_Z{z2}_M{m:.1f}", mb2, (cd, 0.0, 0.0)))
+            m2 = mb2.metrics()
+            tot_tris += m2["triangles"]
+            tot_vol = round(tot_vol + m2["volume_cm3"], 2)
+        return parts, {"triangles": tot_tris, "volume_cm3": tot_vol, "parts": len(parts)}
+
+    @classmethod
+    def build_knurled_knob(
+        cls,
+        outer_dia_mm: float = 28.0,
+        height_mm: float = 14.0,
+        metric_size: str = "M6",
+        ribs: int = 16,
+    ) -> Tuple[List[Tuple[str, MeshBuilder, Tuple[float, float, float]]], Dict[str, Any]]:
+        """Studio 8: Knurled Thumbscrew Knob with exact M3-M8 captive hex nut/bolt pocket."""
+        specs = {
+            "M3": (5.75, 3.35, 2.7),
+            "M4": (7.25, 4.35, 3.5),
+            "M5": (8.25, 5.35, 4.3),
+            "M6": (10.30, 6.40, 5.3),
+            "M8": (13.35, 8.45, 6.8),
+        }
+        af, shank_d, pocket_d = specs.get(metric_size, specs["M6"])
+        od = max(af + 8.0, min(70.0, float(outer_dia_mm)))
+        ht = max(pocket_d + 4.5, min(36.0, float(height_mm)))
+        nr = max(8, min(32, int(ribs)))
+        neck_h = max(3.0, ht - pocket_d - 1.2)
+        mb = MeshBuilder()
+        neck_r = max(af * 0.65, od * 0.34)
+        neck_out = [(neck_r * math.cos(2 * math.pi * i / 32), neck_r * math.sin(2 * math.pi * i / 32)) for i in range(32)]
+        shank_h = [(shank_d * 0.5 * math.cos(2 * math.pi * i / 24), shank_d * 0.5 * math.sin(2 * math.pi * i / 24)) for i in range(24)]
+        mb.add_polygon_prism(neck_out, 0.0, neck_h, [shank_h])
+        r_hi = od * 0.5
+        r_lo = max(neck_r + 1.0, r_hi - 1.35)
+        knurl_out: List[Pt2] = []
+        for i in range(nr * 2):
+            a = 2.0 * math.pi * i / (nr * 2)
+            r = r_hi if (i % 2 == 0) else r_lo
+            knurl_out.append((r * math.cos(a), r * math.sin(a)))
+        hex_r = (af * 0.5) / math.cos(math.pi / 6.0)
+        hex_hole = [(hex_r * math.cos(i * math.pi / 3.0), hex_r * math.sin(i * math.pi / 3.0)) for i in range(6)]
+        mb.add_polygon_prism(knurl_out, neck_h, ht, [hex_hole])
+        mt = mb.metrics()
+        return [(f"KnurledKnob_{metric_size}", mb, (0.0, 0.0, 0.0))], mt
+
+    @classmethod
+    def build_pipe_clamp(
+        cls,
+        pipe_dia_mm: float = 20.0,
+        wall_mm: float = 3.2,
+        height_mm: float = 14.0,
+        screw_dia_mm: float = 4.4,
+        ears: int = 2,
+    ) -> Tuple[List[Tuple[str, MeshBuilder, Tuple[float, float, float]]], Dict[str, Any]]:
+        """Studio 9: Parametric 1-Ear or 2-Ear Pipe / Conduit Mounting Clamp (0 open edges)."""
+        r_in = max(3.0, min(40.0, float(pipe_dia_mm) * 0.5))
+        w = max(2.0, min(8.0, float(wall_mm)))
+        h = max(6.0, min(40.0, float(height_mm)))
+        r_out = r_in + w
+        ear_len = max(10.0, float(screw_dia_mm) * 2.8)
+        mb = MeshBuilder()
+        a_start = math.radians(-35.0)
+        a_end = math.radians(215.0)
+        segs = 36
+        poly: List[Pt2] = []
+        for i in range(segs + 1):
+            a = a_start + (a_end - a_start) * (i / segs)
+            poly.append((r_out * math.cos(a), r_out * math.sin(a)))
+        for i in range(segs, -1, -1):
+            a = a_start + (a_end - a_start) * (i / segs)
+            poly.append((r_in * math.cos(a), r_in * math.sin(a)))
+        mb.add_polygon_prism(poly, 0.0, h)
+        ear_sides = (1.0, -1.0) if int(ears) >= 2 else (1.0,)
+        sr = max(1.2, float(screw_dia_mm) * 0.5)
+        for sx in ear_sides:
+            x0 = sx * (r_in + w * 0.35)
+            x1 = sx * (r_out + ear_len)
+            xa, xb = min(x0, x1), max(x0, x1)
+            pad_ya, pad_yb = -r_out - 2.0, -r_out + 10.0
+            cx = sx * (r_out + ear_len * 0.55)
+            cy = (pad_ya + pad_yb) * 0.5
+            pad_rect = [(xa, pad_ya), (xb, pad_ya), (xb, pad_yb), (xa, pad_yb)]
+            shole = [(cx + sr * math.cos(2 * math.pi * k / 20), cy + sr * math.sin(2 * math.pi * k / 20)) for k in range(20)]
+            mb.add_polygon_prism(pad_rect, 0.0, max(3.6, w * 1.25), [shole])
+        mt = mb.metrics()
+        return [(f"PipeClamp_{int(pipe_dia_mm)}mm_{int(ears)}ear", mb, (0.0, 0.0, 0.0))], mt
+
+
+
 # =============================================================================
 # 3. OrcaSlicer Host Integration, Config Store & Cross-Platform Export
 # =============================================================================
+    @staticmethod
+    def _make_internal_gear_ring(teeth: int, module_mm: float, clearance_mm: float = 0.30) -> List[Pt2]:
+        z = max(16, min(96, int(teeth)))
+        m = max(0.8, min(4.0, float(module_mm)))
+        clr = max(0.15, min(0.8, float(clearance_mm)))
+        rp = 0.5 * m * z
+        r_tip = max(4.0, rp - 0.85 * m + clr)
+        r_root = rp + 1.15 * m + clr
+        pts: List[Pt2] = []
+        pitch_ang = 2.0 * math.pi / z
+        for i in range(z):
+            a0 = i * pitch_ang
+            for frac, r in ((0.06, r_root), (0.24, r_tip), (0.46, r_tip), (0.64, r_root)):
+                a = a0 + frac * pitch_ang
+                pts.append((r * math.cos(a), r * math.sin(a)))
+        return pts
+
+    @staticmethod
+    def _make_timing_pulley_ring(teeth: int, pitch_mm: float = 2.0) -> List[Pt2]:
+        z = max(12, min(64, int(teeth)))
+        p = max(1.5, min(6.0, float(pitch_mm)))
+        rp = (z * p) / (2.0 * math.pi)
+        r_out = rp - 0.254 if abs(p - 2.0) < 0.2 else rp - 0.38
+        tooth_depth = 0.76 if abs(p - 2.0) < 0.2 else (1.22 if abs(p - 3.0) < 0.2 else 2.06)
+        r_in = max(2.5, r_out - tooth_depth)
+        pts: List[Pt2] = []
+        pitch_ang = 2.0 * math.pi / z
+        for i in range(z):
+            a0 = i * pitch_ang
+            for frac, r in (
+                (0.00, r_out),
+                (0.24, r_out),
+                (0.36, r_in + tooth_depth * 0.28),
+                (0.50, r_in),
+                (0.64, r_in + tooth_depth * 0.28),
+                (0.76, r_out),
+            ):
+                a = a0 + frac * pitch_ang
+                pts.append((r * math.cos(a), r * math.sin(a)))
+        return pts
+
+    @classmethod
+    def build_planetary_gear(
+        cls,
+        sun_teeth: int = 12,
+        planet_teeth: int = 9,
+        num_planets: int = 3,
+        module_mm: float = 1.8,
+        thick_mm: float = 10.0,
+        clearance_mm: float = 0.30,
+        bore_dia_mm: float = 6.0,
+    ) -> Tuple[List[Tuple[str, MeshBuilder, Tuple[float, float, float]]], Dict[str, Any]]:
+        """Studio 10: Print-in-Place Planetary Gear Set (Sun + N Planets + Internal Ring, 0 open edges)."""
+        zs = max(8, min(30, int(sun_teeth)))
+        zp = max(6, min(24, int(planet_teeth)))
+        np_cnt = max(3, min(5, int(num_planets)))
+        m = max(1.0, min(3.0, float(module_mm)))
+        th = max(4.0, min(30.0, float(thick_mm)))
+        clr = max(0.18, min(0.60, float(clearance_mm)))
+        zr = zs + 2 * zp
+        # Ensure ring/sun compatibility for symmetric planets: adjust zr or orbit cleanly
+        r_orbit = 0.5 * m * (zs + zp) + clr * 0.65
+
+        parts: List[Tuple[str, MeshBuilder, Tuple[float, float, float]]] = []
+        tot_tris = 0
+        tot_vol = 0.0
+
+        # 1. Sun Gear
+        mb_sun = MeshBuilder()
+        sun_outer = cls._make_gear_ring(zs, m, 0.0)
+        sun_hole = cls._make_bore_hole(min(bore_dia_mm, max(2.0, m * zs * 0.55)), "round") if bore_dia_mm >= 2.0 else None
+        mb_sun.add_polygon_prism(sun_outer, 0.0, th, [sun_hole] if sun_hole else None)
+        parts.append((f"Planetary_Sun_Z{zs}", mb_sun, (0.0, 0.0, 0.0)))
+        ms = mb_sun.metrics()
+        tot_tris += ms["triangles"]
+        tot_vol += ms["volume_cm3"]
+
+        # 2. Planet Gears
+        p_bore = max(3.0, min(bore_dia_mm, m * zp * 0.42))
+        for k in range(np_cnt):
+            ang = 2.0 * math.pi * k / np_cnt
+            px = r_orbit * math.cos(ang)
+            py = r_orbit * math.sin(ang)
+            phase = math.pi / zp + ang * (1.0 + zs / float(zp))
+            mb_p = MeshBuilder()
+            p_outer = cls._make_gear_ring(zp, m, phase)
+            p_hole = cls._make_bore_hole(p_bore, "round") if p_bore >= 2.0 else None
+            mb_p.add_polygon_prism(p_outer, 0.0, th, [p_hole] if p_hole else None)
+            parts.append((f"Planetary_Planet{k + 1}_Z{zp}", mb_p, (px, py, 0.0)))
+            mp = mb_p.metrics()
+            tot_tris += mp["triangles"]
+            tot_vol += mp["volume_cm3"]
+
+        # 3. Internal Ring Gear
+        mb_ring = MeshBuilder()
+        r_outer = 0.5 * m * zr + 1.25 * m + clr + 4.2
+        ring_outer = circle_ring(0.0, 0.0, r_outer, segs=max(64, zr * 2))
+        ring_inner = cls._make_internal_gear_ring(zr, m, clr * 1.15)
+        mb_ring.add_polygon_prism(ring_outer, 0.0, th, [ring_inner])
+        parts.append((f"Planetary_Ring_Z{zr}", mb_ring, (0.0, 0.0, 0.0)))
+        mr = mb_ring.metrics()
+        tot_tris += mr["triangles"]
+        tot_vol = round(tot_vol + mr["volume_cm3"], 2)
+
+        ratio = round(1.0 + zr / float(zs), 2)
+        return parts, {"triangles": tot_tris, "volume_cm3": tot_vol, "parts": len(parts), "ratio": ratio, "z_ring": zr}
+
+    @classmethod
+    def build_timing_pulley(
+        cls,
+        belt_profile: str = "GT2",
+        teeth: int = 20,
+        belt_width_mm: float = 6.5,
+        bore_dia_mm: float = 5.0,
+        bore_type: str = "d_shaft",
+        flanges: bool = True,
+        hub_height_mm: float = 6.0,
+    ) -> Tuple[List[Tuple[str, MeshBuilder, Tuple[float, float, float]]], Dict[str, Any]]:
+        """Studio 11: GT2 / HTD-3M / HTD-5M Timing Belt Pulley with flanges & shaft hub."""
+        prof = str(belt_profile or "GT2").upper()
+        pitch = 2.0 if "GT2" in prof else (3.0 if "3" in prof else 5.0)
+        z = max(12, min(64, int(teeth)))
+        bw = max(4.0, min(20.0, float(belt_width_mm)))
+        hub_h = max(0.0, min(16.0, float(hub_height_mm)))
+        rp = (z * pitch) / (2.0 * math.pi)
+        max_bore = max(2.0, rp * 1.35)
+        bd = max(2.0, min(max_bore, float(bore_dia_mm)))
+        bore = cls._make_bore_hole(bd, bore_type)
+
+        mb = MeshBuilder()
+        flg_t = 1.6 if flanges else 0.0
+        r_flg = rp + (1.6 if pitch <= 2.5 else 2.2)
+        z_cur = 0.0
+
+        eps_z = 0.02
+        if flanges:
+            mb.add_polygon_prism(circle_ring(0.0, 0.0, r_flg, segs=64), 0.0, flg_t + eps_z, [bore])
+            z_cur = flg_t
+
+        pulley_ring = cls._make_timing_pulley_ring(z, pitch)
+        mb.add_polygon_prism(pulley_ring, max(0.0, z_cur - eps_z), z_cur + bw + (eps_z if flanges or hub_h >= 1.5 else 0.0), [bore])
+        z_cur += bw
+
+        if flanges:
+            mb.add_polygon_prism(circle_ring(0.0, 0.0, r_flg, segs=64), z_cur - eps_z, z_cur + flg_t + (eps_z if hub_h >= 1.5 else 0.0), [bore])
+            z_cur += flg_t
+
+        if hub_h >= 1.5:
+            r_hub = min(r_flg, max(bd * 0.5 + 3.2, rp * 0.68))
+            mb.add_polygon_prism(circle_ring(0.0, 0.0, r_hub, segs=48), z_cur - eps_z, z_cur + hub_h, [bore])
+            z_cur += hub_h
+
+        meta = mb.metrics()
+        meta["pitch_dia_mm"] = round(rp * 2.0, 2)
+        meta["total_h_mm"] = round(z_cur, 1)
+        return [(f"Pulley_{prof}_Z{z}", mb, (0.0, 0.0, 0.0))], meta
+
+    @classmethod
+    def build_rack_pinion(
+        cls,
+        rack_teeth: int = 16,
+        pinion_teeth: int = 14,
+        module_mm: float = 2.0,
+        thick_mm: float = 8.0,
+        rack_back_mm: float = 6.0,
+        bore_dia_mm: float = 5.0,
+        include_pinion: bool = True,
+    ) -> Tuple[List[Tuple[str, MeshBuilder, Tuple[float, float, float]]], Dict[str, Any]]:
+        """Studio 12: Watertight Linear Toothed Rack + optional Matching Pinion Gear."""
+        nr = max(6, min(40, int(rack_teeth)))
+        zp = max(8, min(40, int(pinion_teeth)))
+        m = max(1.0, min(4.0, float(module_mm)))
+        th = max(3.0, min(30.0, float(thick_mm)))
+        back = max(3.5, min(20.0, float(rack_back_mm)))
+        pitch = math.pi * m
+        rack_len = nr * pitch
+
+        # Build watertight closed 2D rack contour in XY
+        y_root = back
+        y_tip = back + 2.0 * m
+        pts: List[Pt2] = [(0.0, 0.0), (rack_len, 0.0), (rack_len, y_root)]
+        for i in range(nr - 1, -1, -1):
+            x0 = i * pitch
+            pts.append((x0 + 0.86 * pitch, y_root))
+            pts.append((x0 + 0.68 * pitch, y_tip))
+            pts.append((x0 + 0.32 * pitch, y_tip))
+            pts.append((x0 + 0.14 * pitch, y_root))
+        pts.append((0.0, y_root))
+
+        holes: List[List[Pt2]] = []
+        if back >= 5.0 and rack_len >= 24.0:
+            r_mh = min(2.2, back * 0.28)
+            holes.append(circle_ring(max(6.0, rack_len * 0.12), back * 0.45, r_mh, 20))
+            holes.append(circle_ring(min(rack_len - 6.0, rack_len * 0.88), back * 0.45, r_mh, 20))
+
+        mb_rack = MeshBuilder()
+        mb_rack.add_polygon_prism(pts, 0.0, th, holes if holes else None)
+        parts: List[Tuple[str, MeshBuilder, Tuple[float, float, float]]] = [(f"Rack_Z{nr}_M{m:.1f}", mb_rack, (0.0, 0.0, 0.0))]
+        tot_tris = mb_rack.metrics()["triangles"]
+        tot_vol = mb_rack.metrics()["volume_cm3"]
+
+        if include_pinion:
+            mb_pin = MeshBuilder()
+            pin_outer = cls._make_gear_ring(zp, m, 0.0)
+            pin_hole = cls._make_bore_hole(min(bore_dia_mm, max(2.0, m * zp * 0.55)), "round") if bore_dia_mm >= 2.0 else None
+            mb_pin.add_polygon_prism(pin_outer, 0.0, th, [pin_hole] if pin_hole else None)
+            rp_pin = 0.5 * m * zp
+            pin_y = y_tip + rp_pin + 1.2 * m + 4.0
+            parts.append((f"Pinion_Z{zp}_M{m:.1f}", mb_pin, (rack_len * 0.5, pin_y, 0.0)))
+            mp = mb_pin.metrics()
+            tot_tris += mp["triangles"]
+            tot_vol = round(tot_vol + mp["volume_cm3"], 2)
+
+        return parts, {"triangles": tot_tris, "volume_cm3": tot_vol, "parts": len(parts), "rack_len_mm": round(rack_len, 1)}
+
+    @classmethod
+    def build_pip_bearing(
+        cls,
+        outer_dia_mm: float = 22.0,
+        inner_dia_mm: float = 8.0,
+        height_mm: float = 7.0,
+        num_rollers: int = 8,
+        clearance_mm: float = 0.30,
+    ) -> Tuple[List[Tuple[str, MeshBuilder, Tuple[float, float, float]]], Dict[str, Any]]:
+        """Studio 13: Print-in-Place Captive Roller Bearing (default 608: 22x8x7mm, 0 open edges)."""
+        r_out = max(8.0, min(60.0, float(outer_dia_mm) * 0.5))
+        r_in = max(2.0, min(r_out - 5.5, float(inner_dia_mm) * 0.5))
+        h = max(4.0, min(30.0, float(height_mm)))
+        clr = max(0.18, min(0.55, float(clearance_mm)))
+
+        radial_span = r_out - r_in
+        r_pitch = 0.5 * (r_in + r_out)
+        r_roller_nom = max(1.4, min(radial_span * 0.28, (math.pi * r_pitch / max(6, int(num_rollers))) - clr * 1.4))
+        n_roll = max(6, min(20, int(num_rollers)))
+        # Ensure rollers never collide circumferentially
+        max_n = max(6, int((2.0 * math.pi * r_pitch) / (2.0 * r_roller_nom + 2.0 * clr + 0.35)))
+        n_roll = min(n_roll, max_n)
+
+        groove = min(0.65, r_roller_nom * 0.28, h * 0.14)
+        ch = min(0.45, h * 0.1)
+        r_in_race = r_pitch - r_roller_nom - clr
+        r_out_race = r_pitch + r_roller_nom + clr
+
+        parts: List[Tuple[str, MeshBuilder, Tuple[float, float, float]]] = []
+        tot_tris = 0
+        tot_vol = 0.0
+
+        # 1. Inner Race (with captive V-groove on outer wall)
+        mb_in = MeshBuilder()
+        in_prof = [
+            (r_in + ch, r_in_race, 0.0),
+            (r_in, r_in_race, ch),
+            (r_in, r_in_race - groove, h * 0.5),
+            (r_in, r_in_race, h - ch),
+            (r_in + ch, r_in_race, h),
+        ]
+        mb_in.add_revolved_hollow_profile(in_prof, segs=56)
+        parts.append((f"Bearing_InnerRace_ID{int(r_in*2)}", mb_in, (0.0, 0.0, 0.0)))
+        mi = mb_in.metrics()
+        tot_tris += mi["triangles"]
+        tot_vol += mi["volume_cm3"]
+
+        # 2. Outer Race (with opposing captive V-groove on inner wall)
+        mb_out = MeshBuilder()
+        out_prof = [
+            (r_out_race, r_out - ch, 0.0),
+            (r_out_race, r_out, ch),
+            (r_out_race + groove, r_out, h * 0.5),
+            (r_out_race, r_out, h - ch),
+            (r_out_race, r_out - ch, h),
+        ]
+        mb_out.add_revolved_hollow_profile(out_prof, segs=56)
+        parts.append((f"Bearing_OuterRace_OD{int(r_out*2)}", mb_out, (0.0, 0.0, 0.0)))
+        mo = mb_out.metrics()
+        tot_tris += mo["triangles"]
+        tot_vol += mo["volume_cm3"]
+
+        # 3. Captive Double-Cone Rollers (bulged at z=h/2 to lock inside race V-grooves)
+        mb_roll = MeshBuilder()
+        z_pad = min(0.25, h * 0.05)
+        r_hole_r = max(0.45, r_roller_nom * 0.28)
+        r_end = max(r_hole_r + 0.45, r_roller_nom - groove * 0.15)
+        r_mid = r_roller_nom + groove * 0.85
+        roll_prof = [
+            (r_hole_r, r_end, z_pad),
+            (r_hole_r, r_mid, h * 0.5),
+            (r_hole_r, r_end, h - z_pad),
+        ]
+        for k in range(n_roll):
+            a = 2.0 * math.pi * k / n_roll
+            mb_roll.add_revolved_hollow_profile(roll_prof, segs=24, cx=r_pitch * math.cos(a), cy=r_pitch * math.sin(a))
+        parts.append((f"Bearing_Rollers_{n_roll}x", mb_roll, (0.0, 0.0, 0.0)))
+        mr = mb_roll.metrics()
+        tot_tris += mr["triangles"]
+        tot_vol = round(tot_vol + mr["volume_cm3"], 2)
+
+        return parts, {"triangles": tot_tris, "volume_cm3": tot_vol, "parts": len(parts), "rollers": n_roll}
+
+
 def detect_host_info() -> Dict[str, Any]:
     info = {"app_lang": "", "printer_name": "Orca Printer"}
     if not orca or not hasattr(orca, "host"):
@@ -1045,13 +1516,14 @@ MAIN_UI_HTML = r"""<!DOCTYPE html>
 :root{--bg:#f8fafc;--surface:#ffffff;--surface2:#f1f5f9;--fg:#0f172a;--muted:#475569;--border:#cbd5e1;--accent:#0284c7;--accent-h:#0369a1;--ok:#059669;--warn:#d97706;--bp-bg:#0f172a}
 body.dark{--bg:#12151c;--surface:#1b202b;--surface2:#242b38;--fg:#f1f5f9;--muted:#94a3b8;--border:#334155;--accent:#0ea5e9;--accent-h:#38bdf8;--ok:#10b981;--warn:#f59e0b;--bp-bg:#0b1120}
 *{box-sizing:border-box}
-body{margin:0;padding:10px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--fg);font-size:12.5px}
+body{margin:0;padding:10px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--fg);font-size:12.5px;color-scheme:dark}
+.app-shell{width:100%;max-width:1120px;margin:0 auto}
 .topbar{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px}
 .brand{font-weight:700;font-size:13.5px;display:flex;align-items:center;gap:6px}
 .badge{font-size:10px;padding:2px 6px;border-radius:999px;background:var(--surface2);border:1px solid var(--border);color:var(--muted)}
 .top-ctrl{display:flex;gap:5px}
 .top-ctrl select,.top-ctrl button{padding:4px 7px;border-radius:6px;border:1px solid var(--border);background:var(--surface);color:var(--fg);font-size:11px;cursor:pointer}
-.tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin-bottom:8px}
+.tabs{display:grid;grid-template-columns:repeat(auto-fit,minmax(92px,1fr));gap:4px;margin-bottom:8px}
 .tab-btn{padding:6px 4px;border-radius:8px;border:1px solid var(--border);background:var(--surface);color:var(--muted);font-weight:600;font-size:11px;cursor:pointer;text-align:center}
 .tab-btn.active{background:var(--accent);color:#fff;border-color:var(--accent)}
 .bp-wrap{background:var(--bp-bg);border:1px solid var(--border);border-radius:10px;padding:6px;margin-bottom:8px}
@@ -1075,6 +1547,7 @@ input[type="number"],select{width:100%;padding:6px 8px;border-radius:7px;border:
 </style>
 </head>
 <body>
+<div class="app-shell">
 <div class="topbar">
   <div class="brand">⚙️ Mechanical Parts <span class="badge">v__PLUGIN_VERSION__</span></div>
   <div class="top-ctrl">
@@ -1090,6 +1563,13 @@ input[type="number"],select{width:100%;padding:6px 8px;border-radius:7px;border:
   <button class="tab-btn" data-tab="cable" data-i18n="t_cable">🪢 Cable Clip</button>
   <button class="tab-btn" data-tab="bracket" data-i18n="t_bracket">📐 L-Bracket</button>
   <button class="tab-btn" data-tab="hinge" data-i18n="t_hinge">🚪 PIP Hinge</button>
+  <button class="tab-btn" data-tab="gear" data-i18n="t_gear">⚙️ Gears</button>
+  <button class="tab-btn" data-tab="knob" data-i18n="t_knob">🎛️ Knobs</button>
+  <button class="tab-btn" data-tab="clamp" data-i18n="t_clamp">🔧 Pipe Clamp</button>
+  <button class="tab-btn" data-tab="planetary" data-i18n="t_planet">🪐 Planetary</button>
+  <button class="tab-btn" data-tab="pulley" data-i18n="t_pulley">⛓️ GT2 Pulley</button>
+  <button class="tab-btn" data-tab="rack" data-i18n="t_rack">📏 Rack/Pinion</button>
+  <button class="tab-btn" data-tab="bearing" data-i18n="t_bearing">⭕ Bearing</button>
 </div>
 
 <div class="bp-wrap">
@@ -1189,22 +1669,124 @@ input[type="number"],select{width:100%;padding:6px 8px;border-radius:7px;border:
   </div>
 </div></div>
 
+<!-- 7. SPUR GEARS & MESHED PAIRS -->
+<div id="sec-gear" class="sec"><div class="card">
+  <div class="g3">
+    <div><label class="lbl" data-i18n="l_z1">Teeth (Z1)</label><input type="number" id="gr_z1" value="20" min="8" max="60"></div>
+    <div><label class="lbl" data-i18n="l_mod">Module (mm)</label><input type="number" id="gr_m" value="2.0" min="1.0" max="4.0" step="0.25"></div>
+    <div><label class="lbl" data-i18n="l_thk">Thick (mm)</label><input type="number" id="gr_t" value="8.0" min="3" max="40" step="0.5"></div>
+  </div>
+  <div class="g2" style="margin-top:6px">
+    <div><label class="lbl" data-i18n="l_bore">Bore Ø (mm)</label><input type="number" id="gr_bd" value="6.0" min="0" max="30" step="0.2"></div>
+    <div><label class="lbl" data-i18n="l_btype">Bore Shape</label><select id="gr_bt"><option value="round">Round</option><option value="d_shaft">D-Shaft</option><option value="hex">Hex</option></select></div>
+  </div>
+  <label class="chk"><input type="checkbox" id="gr_pair" checked> <span data-i18n="c_pair">Generate Meshed Gear Pair (Z2)</span></label>
+  <div id="gr_z2_wrap" style="margin-top:4px"><label class="lbl" data-i18n="l_z2">Gear 2 Teeth (Z2)</label><input type="number" id="gr_z2" value="12" min="8" max="60"></div>
+</div></div>
+
+<!-- 8. KNURLED KNOBS & M3-M8 THUMBSCREWS -->
+<div id="sec-knob" class="sec"><div class="card">
+  <div class="g2">
+    <div><label class="lbl" data-i18n="l_metric">Captive Hex Nut/Bolt</label><select id="kn_m"><option value="M3">M3 (5.5 mm hex)</option><option value="M4">M4 (7.0 mm hex)</option><option value="M5">M5 (8.0 mm hex)</option><option value="M6" selected>M6 (10.0 mm hex)</option><option value="M8">M8 (13.0 mm hex)</option></select></div>
+    <div><label class="lbl" data-i18n="l_od">Outer Ø (mm)</label><input type="number" id="kn_od" value="28" min="14" max="70"></div>
+  </div>
+  <div class="g2" style="margin-top:6px">
+    <div><label class="lbl" data-i18n="l_h2">Height (mm)</label><input type="number" id="kn_h" value="14" min="8" max="36"></div>
+    <div><label class="lbl" data-i18n="l_ribs">Knurl Ribs</label><input type="number" id="kn_r" value="16" min="8" max="32"></div>
+  </div>
+</div></div>
+
+<!-- 9. PIPE & CABLE CLAMPS -->
+<div id="sec-clamp" class="sec"><div class="card">
+  <div class="g3">
+    <div><label class="lbl" data-i18n="l_pod">Pipe Ø (mm)</label><input type="number" id="cl_d" value="20" min="6" max="80"></div>
+    <div><label class="lbl" data-i18n="l_wall2">Wall (mm)</label><input type="number" id="cl_w" value="3.2" min="2.0" max="8.0" step="0.2"></div>
+    <div><label class="lbl" data-i18n="l_h2">Height (mm)</label><input type="number" id="cl_h" value="14" min="6" max="40"></div>
+  </div>
+  <div class="g2" style="margin-top:6px">
+    <div><label class="lbl" data-i18n="l_sc">Screw Ø (mm)</label><input type="number" id="cl_sd" value="4.4" min="2.4" max="10" step="0.2"></div>
+    <div><label class="lbl" data-i18n="l_ears">Mounting Ears</label><select id="cl_e"><option value="2" selected>2 Ears (Symmetric)</option><option value="1">1 Ear (Compact)</option></select></div>
+  </div>
+</div></div>
+
+<!-- 10. PRINT-IN-PLACE PLANETARY GEAR -->
+<div id="sec-planetary" class="sec"><div class="card">
+  <div class="g3">
+    <div><label class="lbl" data-i18n="l_pl_sun">Sun Teeth</label><input type="number" id="pl_zs" value="12" min="8" max="30"></div>
+    <div><label class="lbl" data-i18n="l_pl_pln">Planet Teeth</label><input type="number" id="pl_zp" value="9" min="6" max="24"></div>
+    <div><label class="lbl" data-i18n="l_pl_cnt">Planets</label><select id="pl_cnt"><option value="3" selected>3 Planets</option><option value="4">4 Planets</option><option value="5">5 Planets</option></select></div>
+  </div>
+  <div class="g3" style="margin-top:6px">
+    <div><label class="lbl" data-i18n="l_mod">Module (mm)</label><input type="number" id="pl_m" value="1.8" min="1.0" max="3.0" step="0.1"></div>
+    <div><label class="lbl" data-i18n="l_thk">Thickness (mm)</label><input type="number" id="pl_t" value="10" min="4" max="30"></div>
+    <div><label class="lbl" data-i18n="l_clr">Clearance (mm)</label><input type="number" id="pl_c" value="0.30" min="0.18" max="0.60" step="0.02"></div>
+  </div>
+  <div class="g2" style="margin-top:6px">
+    <div><label class="lbl" data-i18n="l_bore">Sun Bore Ø (mm)</label><input type="number" id="pl_bd" value="6.0" min="0" max="20" step="0.5"></div>
+    <div><label class="lbl">Info</label><div style="padding:6px 8px;border-radius:7px;background:var(--surface2);font-size:11px;color:var(--muted)">Ring Z = Sun + 2×Planet</div></div>
+  </div>
+</div></div>
+
+<!-- 11. GT2 / HTD TIMING PULLEY -->
+<div id="sec-pulley" class="sec"><div class="card">
+  <div class="g3">
+    <div><label class="lbl" data-i18n="l_pu_prof">Belt Profile</label><select id="pu_prof"><option value="GT2" selected>GT2 (2mm Pitch)</option><option value="HTD3M">HTD-3M (3mm)</option><option value="HTD5M">HTD-5M (5mm)</option></select></div>
+    <div><label class="lbl" data-i18n="l_z1">Teeth</label><input type="number" id="pu_z" value="20" min="12" max="64"></div>
+    <div><label class="lbl" data-i18n="l_pu_bw">Belt W (mm)</label><input type="number" id="pu_bw" value="6.5" min="4" max="20" step="0.5"></div>
+  </div>
+  <div class="g3" style="margin-top:6px">
+    <div><label class="lbl" data-i18n="l_bore">Bore Ø (mm)</label><input type="number" id="pu_bd" value="5.0" min="2" max="24" step="0.5"></div>
+    <div><label class="lbl" data-i18n="l_btype">Bore Shape</label><select id="pu_bt"><option value="d_shaft" selected>D-Shaft (NEMA17)</option><option value="round">Round</option><option value="hex">Hex</option></select></div>
+    <div><label class="lbl" data-i18n="l_pu_hub">Hub H (mm)</label><input type="number" id="pu_hub" value="6.0" min="0" max="16" step="0.5"></div>
+  </div>
+  <label class="chk"><input type="checkbox" id="pu_flg" checked><span data-i18n="c_pu_flg">Include Dual Belt Retention Flanges</span></label>
+</div></div>
+
+<!-- 12. RACK & PINION -->
+<div id="sec-rack" class="sec"><div class="card">
+  <div class="g3">
+    <div><label class="lbl" data-i18n="l_rk_rt">Rack Teeth</label><input type="number" id="rk_rt" value="16" min="6" max="40"></div>
+    <div><label class="lbl" data-i18n="l_rk_pt">Pinion Teeth</label><input type="number" id="rk_pt" value="14" min="8" max="40"></div>
+    <div><label class="lbl" data-i18n="l_mod">Module (mm)</label><input type="number" id="rk_m" value="2.0" min="1.0" max="4.0" step="0.2"></div>
+  </div>
+  <div class="g3" style="margin-top:6px">
+    <div><label class="lbl" data-i18n="l_thk">Thickness (mm)</label><input type="number" id="rk_t" value="8.0" min="3" max="30"></div>
+    <div><label class="lbl" data-i18n="l_rk_bk">Rack Base (mm)</label><input type="number" id="rk_bk" value="6.0" min="3.5" max="20" step="0.5"></div>
+    <div><label class="lbl" data-i18n="l_bore">Pinion Bore Ø</label><input type="number" id="rk_bd" value="5.0" min="0" max="20" step="0.5"></div>
+  </div>
+  <label class="chk"><input type="checkbox" id="rk_inc" checked><span data-i18n="c_rk_inc">Include Matching Pinion Gear on Plate</span></label>
+</div></div>
+
+<!-- 13. PRINT-IN-PLACE ROLLER BEARING -->
+<div id="sec-bearing" class="sec"><div class="card">
+  <div class="g3">
+    <div><label class="lbl" data-i18n="l_od">Outer Ø (mm)</label><input type="number" id="bg_od" value="22" min="16" max="120"></div>
+    <div><label class="lbl" data-i18n="l_id">Inner Ø (mm)</label><input type="number" id="bg_id" value="8" min="4" max="80"></div>
+    <div><label class="lbl" data-i18n="l_h2">Height (mm)</label><input type="number" id="bg_h" value="7" min="4" max="30"></div>
+  </div>
+  <div class="g2" style="margin-top:6px">
+    <div><label class="lbl" data-i18n="l_bg_r">Captive Rollers</label><input type="number" id="bg_n" value="8" min="6" max="20"></div>
+    <div><label class="lbl" data-i18n="l_clr">PIP Clearance (mm)</label><input type="number" id="bg_c" value="0.30" min="0.18" max="0.55" step="0.02"></div>
+  </div>
+</div></div>
+
 <div class="actions">
   <button class="btn-p" id="btn3mf" data-i18n="b_3mf">🚀 Export .3MF</button>
   <button class="btn-s" id="btnStl">STL</button>
 </div>
-<div id="statusBar" class="status">Ready · 100% offline pure Python + NumPy engine.</div>
+<div id="statusBar" class="status">Ready · 100% offline 13-studio NumPy + rectpack engine.</div>
+</div>
 
 <script>
 const INIT_STATE = __INIT_STATE_JSON__;
 const I18N = {
-  en:{t_spring:"🌀 Springs",t_hose:"🔌 Hose/Funnel",t_washer:"🔩 Spacers",t_cable:"🪢 Cable Clip",t_bracket:"📐 L-Bracket",t_hinge:"🚪 PIP Hinge",l_sp_mode:"Spring Type",l_w:"Width / OD (mm)",l_h:"Height (mm)",l_d:"Depth (mm)",l_wall:"Blade / Wire (mm)",l_waves:"Waves / Turns",l_hs_mode:"Type",l_da:"Ø Side A / Mouth",l_db:"Ø Side B / Spout",l_wall2:"Wall (mm)",c_grip:"Add Raised Hose Grip Rings",l_id:"Inner Ø (mm)",l_od:"Outer Ø (mm)",l_h2:"Height (mm)",l_ch:"Chamfer (mm)",l_cnt:"Batch Count (1–16)",c_flg:"Flanged / Stepped Bushing",l_cb_mode:"Type",l_cd:"Cable Ø (mm)",l_len:"Length / Width",c_gus:"Dual Side Reinforcement Gussets",b_3mf:"🚀 Export .3MF",l_col_a:"Collar A (mm)",l_taper:"Taper / Cone",l_col_b:"Collar B / Spout",l_fd:"Flange Ø (mm)",l_fh:"Flange H (mm)",l_sc:"Screw Ø (mm)",l_lega:"Leg A (mm)",l_legb:"Leg B (mm)",l_bw:"Width (mm)",l_thk:"Thickness (mm)",l_hl:"Length (mm)",l_lw:"Leaf W (mm)",l_knk:"Knuckles",l_clr:"Clearance (mm)"},
-  pt:{t_spring:"🌀 Molas",t_hose:"🔌 Mangueira/Funil",t_washer:"🔩 Arruelas/Buchas",t_cable:"🪢 Cabos/P-Clip",t_bracket:"📐 Cantoneira L",t_hinge:"🚪 Dobradiça PIP",l_sp_mode:"Tipo de Mola",l_w:"Largura / Ø Ext",l_h:"Altura (mm)",l_d:"Profund. (mm)",l_wall:"Lâmina / Fio (mm)",l_waves:"Ondas / Espiras",l_hs_mode:"Tipo",l_da:"Ø Lado A / Boca",l_db:"Ø Lado B / Bico",l_wall2:"Parede (mm)",c_grip:"Anéis de Trava p/ Mangueira",l_id:"Ø Interno (mm)",l_od:"Ø Externo (mm)",l_h2:"Altura (mm)",l_ch:"Chanfro (mm)",l_cnt:"Qtd. Lote (1–16)",c_flg:"Bucha com Flange (Escalonada)",l_cb_mode:"Tipo",l_cd:"Ø Cabo (mm)",l_len:"Compr. / Larg.",c_gus:"Nervuras Laterais de Reforço",b_3mf:"🚀 Exportar .3MF",l_col_a:"Encaixe A (mm)",l_taper:"Transição / Cone",l_col_b:"Encaixe B / Bico",l_fd:"Ø Flange (mm)",l_fh:"Alt. Flange (mm)",l_sc:"Ø Parafuso (mm)",l_lega:"Aba A (mm)",l_legb:"Aba B (mm)",l_bw:"Largura (mm)",l_thk:"Espessura (mm)",l_hl:"Comprimento (mm)",l_lw:"Larg. Aba (mm)",l_knk:"Nós (Artic.)",l_clr:"Folga (mm)"},
-  es:{t_spring:"🌀 Resortes",t_hose:"🔌 Tubo/Embudo",t_washer:"🔩 Arandelas",t_cable:"🪢 Cables/Clip",t_bracket:"📐 Escuadra L",t_hinge:"🚪 Bisagra PIP",l_sp_mode:"Tipo Resorte",l_w:"Ancho / Ø Ext",l_h:"Alto (mm)",l_d:"Fondo (mm)",l_wall:"Grosor (mm)",l_waves:"Ondas / Vueltas",l_hs_mode:"Tipo",l_da:"Ø Lado A / Boca",l_db:"Ø Lado B / Pico",l_wall2:"Pared (mm)",c_grip:"Anillos de Agarre",l_id:"Ø Interno (mm)",l_od:"Ø Externo (mm)",l_h2:"Alto (mm)",l_ch:"Bisel (mm)",l_cnt:"Lote (1–16)",c_flg:"Buje con Brida",l_cb_mode:"Tipo",l_cd:"Ø Cable (mm)",l_len:"Largo / Ancho",c_gus:"Refuerzos Laterales",b_3mf:"🚀 Exportar .3MF",l_col_a:"Cuello A (mm)",l_taper:"Cono / Trans.",l_col_b:"Cuello B / Pico",l_fd:"Ø Brida (mm)",l_fh:"Alto Brida (mm)",l_sc:"Ø Tornillo (mm)",l_lega:"Lado A (mm)",l_legb:"Lado B (mm)",l_bw:"Ancho (mm)",l_thk:"Grosor (mm)",l_hl:"Largo (mm)",l_lw:"Ancho Ala (mm)",l_knk:"Nudillos",l_clr:"Holgura (mm)"},
-  de:{t_spring:"🌀 Federn",t_hose:"🔌 Adapter/Trichter",t_washer:"🔩 Scheiben",t_cable:"🪢 Kabelschutz",t_bracket:"📐 L-Winkel",t_hinge:"🚪 Scharnier",l_sp_mode:"Federtyp",l_w:"Breite / Ø",l_h:"Höhe (mm)",l_d:"Tiefe (mm)",l_wall:"Stärke (mm)",l_waves:"Wellen / Wind.",l_hs_mode:"Typ",l_da:"Ø Seite A",l_db:"Ø Seite B",l_wall2:"Wand (mm)",c_grip:"Griffringe hinzufügen",l_id:"Innen-Ø (mm)",l_od:"Außen-Ø (mm)",l_h2:"Höhe (mm)",l_ch:"Fase (mm)",l_cnt:"Anzahl (1–16)",c_flg:"Flanschbuchse",l_cb_mode:"Typ",l_cd:"Kabel-Ø (mm)",l_len:"Länge / Breite",c_gus:"Seitliche Verstärkungen",b_3mf:"🚀 .3MF Export",l_col_a:"Muffe A (mm)",l_taper:"Konus (mm)",l_col_b:"Muffe B (mm)",l_fd:"Flansch-Ø (mm)",l_fh:"Flansch-H (mm)",l_sc:"Schraube-Ø",l_lega:"Schenkel A",l_legb:"Schenkel B",l_bw:"Breite (mm)",l_thk:"Dicke (mm)",l_hl:"Länge (mm)",l_lw:"Flügel B",l_knk:"Gelenke",l_clr:"Spiel (mm)"},
-  fr:{t_spring:"🌀 Ressorts",t_hose:"🔌 Tuyau/Entonnoir",t_washer:"🔩 Rondelles",t_cable:"🪢 Passe-Câble",t_bracket:"📐 Équerre L",t_hinge:"🚪 Charnière",l_sp_mode:"Type Ressort",l_w:"Largeur / Ø",l_h:"Hauteur (mm)",l_d:"Prof. (mm)",l_wall:"Épaisseur (mm)",l_waves:"Ondes / Spires",l_hs_mode:"Type",l_da:"Ø Côté A",l_db:"Ø Côté B",l_wall2:"Paroi (mm)",c_grip:"Anneaux de Maintien",l_id:"Ø Int. (mm)",l_od:"Ø Ext. (mm)",l_h2:"Hauteur (mm)",l_ch:"Chanfrein",l_cnt:"Lot (1–16)",c_flg:"Douille à Collerette",l_cb_mode:"Type",l_cd:"Ø Câble (mm)",l_len:"Long. / Larg.",c_gus:"Goussets de Renfort",b_3mf:"🚀 Exporter .3MF",l_col_a:"Collier A (mm)",l_taper:"Cône / Trans.",l_col_b:"Collier B (mm)",l_fd:"Ø Collerette",l_fh:"H. Collerette",l_sc:"Ø Vis (mm)",l_lega:"Branche A",l_legb:"Branche B",l_bw:"Largeur (mm)",l_thk:"Épaisseur (mm)",l_hl:"Longueur (mm)",l_lw:"Larg. Aile",l_knk:"Nœuds",l_clr:"Jeu (mm)"},
-  zh:{t_spring:"🌀 打印弹簧",t_hose:"🔌 变径管/漏斗",t_washer:"🔩 垫片/轴套",t_cable:"🪢 护线套/线夹",t_bracket:"📐 L型角码",t_hinge:"🚪 一体铰链",l_sp_mode:"弹簧类型",l_w:"宽 / 外径 (mm)",l_h:"高度 (mm)",l_d:"深度 (mm)",l_wall:"厚度 (mm)",l_waves:"波数 / 圈数",l_hs_mode:"类型",l_da:"A端 / 漏斗口径",l_db:"B端 / 出料口径",l_wall2:"壁厚 (mm)",c_grip:"添加防滑卡环",l_id:"内径 (mm)",l_od:"外径 (mm)",l_h2:"高度 (mm)",l_ch:"倒角 (mm)",l_cnt:"批量数量 (1–16)",c_flg:"带法兰阶梯轴套",l_cb_mode:"类型",l_cd:"线缆直径 (mm)",l_len:"长度 / 宽度",c_gus:"两侧加强筋",b_3mf:"🚀 导出 .3MF",l_col_a:"A端接口 (mm)",l_taper:"过渡锥长",l_col_b:"B端/出料口",l_fd:"法兰外径 (mm)",l_fh:"法兰高度 (mm)",l_sc:"螺丝孔径 (mm)",l_lega:"A边长 (mm)",l_legb:"B边长 (mm)",l_bw:"宽度 (mm)",l_thk:"厚度 (mm)",l_hl:"总长 (mm)",l_lw:"页片宽 (mm)",l_knk:"节数",l_clr:"间隙 (mm)"},
-  ja:{t_spring:"🌀 スプリング",t_hose:"🔌 アダプタ/漏斗",t_washer:"🔩 スペーサー",t_cable:"🪢 ケーブル保護",t_bracket:"📐 L字ブラケット",t_hinge:"🚪 一体ヒンジ",l_sp_mode:"バネ種別",l_w:"幅 / 外径 (mm)",l_h:"高さ (mm)",l_d:"奥行 (mm)",l_wall:"厚み (mm)",l_waves:"波数 / 巻数",l_hs_mode:"種別",l_da:"A側 / 口径",l_db:"B側 / 先端径",l_wall2:"壁厚 (mm)",c_grip:"グリップリング追加",l_id:"内径 (mm)",l_od:"外径 (mm)",l_h2:"高さ (mm)",l_ch:"面取り (mm)",l_cnt:"一括数量 (1–16)",c_flg:"フランジ付ブッシュ",l_cb_mode:"種別",l_cd:"ケーブル径 (mm)",l_len:"長さ / 幅",c_gus:"両側補強リブ",b_3mf:"🚀 .3MF 出力",l_col_a:"A側長 (mm)",l_taper:"テーパー長",l_col_b:"B側長 (mm)",l_fd:"フランジ径",l_fh:"フランジ厚",l_sc:"ネジ径 (mm)",l_lega:"辺A (mm)",l_legb:"辺B (mm)",l_bw:"幅 (mm)",l_thk:"厚み (mm)",l_hl:"全長 (mm)",l_lw:"羽根幅 (mm)",l_knk:"ナックル数",l_clr:"クリアランス"}
+  en:{t_planet:"🪐 Planetary",t_pulley:"⛓️ GT2 Pulley",t_rack:"📏 Rack/Pinion",t_bearing:"⭕ Bearing",t_gear:"⚙️ Gears",t_knob:"🎛️ Knobs",t_clamp:"🔧 Pipe Clamp",l_z1:"Teeth (Z1)",l_mod:"Module (mm)",l_bore:"Bore Ø (mm)",l_btype:"Bore Shape",c_pair:"Generate Meshed Gear Pair (Z2)",l_z2:"Gear 2 Teeth (Z2)",l_metric:"Captive Hex Nut/Bolt",l_ribs:"Knurl Ribs",l_pod:"Pipe Ø (mm)",l_ears:"Mounting Ears",t_spring:"🌀 Springs",t_hose:"🔌 Hose/Funnel",t_washer:"🔩 Spacers",t_cable:"🪢 Cable Clip",t_bracket:"📐 L-Bracket",t_hinge:"🚪 PIP Hinge",l_sp_mode:"Spring Type",l_w:"Width / OD (mm)",l_h:"Height (mm)",l_d:"Depth (mm)",l_wall:"Blade / Wire (mm)",l_waves:"Waves / Turns",l_hs_mode:"Type",l_da:"Ø Side A / Mouth",l_db:"Ø Side B / Spout",l_wall2:"Wall (mm)",c_grip:"Add Raised Hose Grip Rings",l_id:"Inner Ø (mm)",l_od:"Outer Ø (mm)",l_h2:"Height (mm)",l_ch:"Chamfer (mm)",l_cnt:"Batch Count (1–16)",c_flg:"Flanged / Stepped Bushing",l_cb_mode:"Type",l_cd:"Cable Ø (mm)",l_len:"Length / Width",c_gus:"Dual Side Reinforcement Gussets",b_3mf:"🚀 Export .3MF",l_col_a:"Collar A (mm)",l_taper:"Taper / Cone",l_col_b:"Collar B / Spout",l_fd:"Flange Ø (mm)",l_fh:"Flange H (mm)",l_sc:"Screw Ø (mm)",l_lega:"Leg A (mm)",l_legb:"Leg B (mm)",l_bw:"Width (mm)",l_thk:"Thickness (mm)",l_hl:"Length (mm)",l_lw:"Leaf W (mm)",l_knk:"Knuckles",l_clr:"Clearance (mm)"},
+  pt:{t_planet:"🪐 Planetária",t_pulley:"⛓️ Polia GT2",t_rack:"📏 Cremalheira",t_bearing:"⭕ Rolamento",t_gear:"⚙️ Engrenagens",t_knob:"🎛️ Manípulos",t_clamp:"🔧 Abraçadeira",l_z1:"Dentes (Z1)",l_mod:"Módulo (mm)",l_bore:"Furo Ø (mm)",l_btype:"Tipo de Furo",c_pair:"Gerar Par Engrenado (Z2)",l_z2:"Dentes Engren. 2 (Z2)",l_metric:"Porca/Parafuso Sextavado",l_ribs:"Nervuras Grip",l_pod:"Ø Tubo (mm)",l_ears:"Abas de Fixação",t_spring:"🌀 Molas",t_hose:"🔌 Mangueira/Funil",t_washer:"🔩 Arruelas/Buchas",t_cable:"🪢 Cabos/P-Clip",t_bracket:"📐 Cantoneira L",t_hinge:"🚪 Dobradiça PIP",l_sp_mode:"Tipo de Mola",l_w:"Largura / Ø Ext",l_h:"Altura (mm)",l_d:"Profund. (mm)",l_wall:"Lâmina / Fio (mm)",l_waves:"Ondas / Espiras",l_hs_mode:"Tipo",l_da:"Ø Lado A / Boca",l_db:"Ø Lado B / Bico",l_wall2:"Parede (mm)",c_grip:"Anéis de Trava p/ Mangueira",l_id:"Ø Interno (mm)",l_od:"Ø Externo (mm)",l_h2:"Altura (mm)",l_ch:"Chanfro (mm)",l_cnt:"Qtd. Lote (1–16)",c_flg:"Bucha com Flange (Escalonada)",l_cb_mode:"Tipo",l_cd:"Ø Cabo (mm)",l_len:"Compr. / Larg.",c_gus:"Nervuras Laterais de Reforço",b_3mf:"🚀 Exportar .3MF",l_col_a:"Encaixe A (mm)",l_taper:"Transição / Cone",l_col_b:"Encaixe B / Bico",l_fd:"Ø Flange (mm)",l_fh:"Alt. Flange (mm)",l_sc:"Ø Parafuso (mm)",l_lega:"Aba A (mm)",l_legb:"Aba B (mm)",l_bw:"Largura (mm)",l_thk:"Espessura (mm)",l_hl:"Comprimento (mm)",l_lw:"Larg. Aba (mm)",l_knk:"Nós (Artic.)",l_clr:"Folga (mm)"},
+  es:{t_planet:"🪐 Planetario",t_pulley:"⛓️ Polea GT2",t_rack:"📏 Cremallera",t_bearing:"⭕ Rodamiento",t_gear:"⚙️ Engranajes",t_knob:"🎛️ Perillas",t_clamp:"🔧 Abrazadera",l_z1:"Dientes (Z1)",l_mod:"Módulo (mm)",l_bore:"Eje Ø (mm)",l_btype:"Tipo Eje",c_pair:"Par Engranado (Z2)",l_z2:"Dientes Z2",l_metric:"Tuerca/Tornillo Hex",l_ribs:"Estrias Grip",l_pod:"Ø Tubo (mm)",l_ears:"Orejas Fijación",t_spring:"🌀 Resortes",t_hose:"🔌 Tubo/Embudo",t_washer:"🔩 Arandelas",t_cable:"🪢 Cables/Clip",t_bracket:"📐 Escuadra L",t_hinge:"🚪 Bisagra PIP",l_sp_mode:"Tipo Resorte",l_w:"Ancho / Ø Ext",l_h:"Alto (mm)",l_d:"Fondo (mm)",l_wall:"Grosor (mm)",l_waves:"Ondas / Vueltas",l_hs_mode:"Tipo",l_da:"Ø Lado A / Boca",l_db:"Ø Lado B / Pico",l_wall2:"Pared (mm)",c_grip:"Anillos de Agarre",l_id:"Ø Interno (mm)",l_od:"Ø Externo (mm)",l_h2:"Alto (mm)",l_ch:"Bisel (mm)",l_cnt:"Lote (1–16)",c_flg:"Buje con Brida",l_cb_mode:"Tipo",l_cd:"Ø Cable (mm)",l_len:"Largo / Ancho",c_gus:"Refuerzos Laterales",b_3mf:"🚀 Exportar .3MF",l_col_a:"Cuello A (mm)",l_taper:"Cono / Trans.",l_col_b:"Cuello B / Pico",l_fd:"Ø Brida (mm)",l_fh:"Alto Brida (mm)",l_sc:"Ø Tornillo (mm)",l_lega:"Lado A (mm)",l_legb:"Lado B (mm)",l_bw:"Ancho (mm)",l_thk:"Grosor (mm)",l_hl:"Largo (mm)",l_lw:"Ancho Ala (mm)",l_knk:"Nudillos",l_clr:"Holgura (mm)"},
+  de:{t_planet:"🪐 Planetenrad",t_pulley:"⛓️ GT2-Riemen",t_rack:"📏 Zahnstange",t_bearing:"⭕ Lager",t_gear:"⚙️ Zahnräder",t_knob:"🎛️ Drehknöpfe",t_clamp:"🔧 Rohrschelle",l_z1:"Zähne (Z1)",l_mod:"Modul (mm)",l_bore:"Bohrung Ø",l_btype:"Bohrungsform",c_pair:"Zahnradpaar erzeugen (Z2)",l_z2:"Zähne Z2",l_metric:"Sechskantmutter",l_ribs:"Rändelrippen",l_pod:"Rohr-Ø (mm)",l_ears:"Laschen",t_spring:"🌀 Federn",t_hose:"🔌 Adapter/Trichter",t_washer:"🔩 Scheiben",t_cable:"🪢 Kabelschutz",t_bracket:"📐 L-Winkel",t_hinge:"🚪 Scharnier",l_sp_mode:"Federtyp",l_w:"Breite / Ø",l_h:"Höhe (mm)",l_d:"Tiefe (mm)",l_wall:"Stärke (mm)",l_waves:"Wellen / Wind.",l_hs_mode:"Typ",l_da:"Ø Seite A",l_db:"Ø Seite B",l_wall2:"Wand (mm)",c_grip:"Griffringe hinzufügen",l_id:"Innen-Ø (mm)",l_od:"Außen-Ø (mm)",l_h2:"Höhe (mm)",l_ch:"Fase (mm)",l_cnt:"Anzahl (1–16)",c_flg:"Flanschbuchse",l_cb_mode:"Typ",l_cd:"Kabel-Ø (mm)",l_len:"Länge / Breite",c_gus:"Seitliche Verstärkungen",b_3mf:"🚀 .3MF Export",l_col_a:"Muffe A (mm)",l_taper:"Konus (mm)",l_col_b:"Muffe B (mm)",l_fd:"Flansch-Ø (mm)",l_fh:"Flansch-H (mm)",l_sc:"Schraube-Ø",l_lega:"Schenkel A",l_legb:"Schenkel B",l_bw:"Breite (mm)",l_thk:"Dicke (mm)",l_hl:"Länge (mm)",l_lw:"Flügel B",l_knk:"Gelenke",l_clr:"Spiel (mm)"},
+  fr:{t_planet:"🪐 Planétaire",t_pulley:"⛓️ Poulie GT2",t_rack:"📏 Crémaillère",t_bearing:"⭕ Roulement",t_gear:"⚙️ Engrenages",t_knob:"🎛️ Boutons",t_clamp:"🔧 Collier Tube",l_z1:"Dents (Z1)",l_mod:"Module (mm)",l_bore:"Alésage Ø",l_btype:"Forme Alésage",c_pair:"Paire d’Engrenages (Z2)",l_z2:"Dents Z2",l_metric:"Écrou/Vis Hex",l_ribs:"Stries Grip",l_pod:"Ø Tube (mm)",l_ears:"Pattes Fixation",t_spring:"🌀 Ressorts",t_hose:"🔌 Tuyau/Entonnoir",t_washer:"🔩 Rondelles",t_cable:"🪢 Passe-Câble",t_bracket:"📐 Équerre L",t_hinge:"🚪 Charnière",l_sp_mode:"Type Ressort",l_w:"Largeur / Ø",l_h:"Hauteur (mm)",l_d:"Prof. (mm)",l_wall:"Épaisseur (mm)",l_waves:"Ondes / Spires",l_hs_mode:"Type",l_da:"Ø Côté A",l_db:"Ø Côté B",l_wall2:"Paroi (mm)",c_grip:"Anneaux de Maintien",l_id:"Ø Int. (mm)",l_od:"Ø Ext. (mm)",l_h2:"Hauteur (mm)",l_ch:"Chanfrein",l_cnt:"Lot (1–16)",c_flg:"Douille à Collerette",l_cb_mode:"Type",l_cd:"Ø Câble (mm)",l_len:"Long. / Larg.",c_gus:"Goussets de Renfort",b_3mf:"🚀 Exporter .3MF",l_col_a:"Collier A (mm)",l_taper:"Cône / Trans.",l_col_b:"Collier B (mm)",l_fd:"Ø Collerette",l_fh:"H. Collerette",l_sc:"Ø Vis (mm)",l_lega:"Branche A",l_legb:"Branche B",l_bw:"Largeur (mm)",l_thk:"Épaisseur (mm)",l_hl:"Longueur (mm)",l_lw:"Larg. Aile",l_knk:"Nœuds",l_clr:"Jeu (mm)"},
+  zh:{t_planet:"🪐 行星齿轮",t_pulley:"⛓️ 同步轮",t_rack:"📏 齿条齿轮",t_bearing:"⭕ 一体轴承",t_gear:"⚙️ 直齿轮",t_knob:"🎛️ 滚花旋钮",t_clamp:"🔧 管夹",l_z1:"齿数 (Z1)",l_mod:"模数 (mm)",l_bore:"孔径 Ø (mm)",l_btype:"轴孔类型",c_pair:"生成啮合齿轮对 (Z2)",l_z2:"从动齿数 (Z2)",l_metric:"内嵌六角螺母",l_ribs:"滚花齿数",l_pod:"管径 Ø (mm)",l_ears:"固定耳数",t_spring:"🌀 打印弹簧",t_hose:"🔌 变径管/漏斗",t_washer:"🔩 垫片/轴套",t_cable:"🪢 护线套/线夹",t_bracket:"📐 L型角码",t_hinge:"🚪 一体铰链",l_sp_mode:"弹簧类型",l_w:"宽 / 外径 (mm)",l_h:"高度 (mm)",l_d:"深度 (mm)",l_wall:"厚度 (mm)",l_waves:"波数 / 圈数",l_hs_mode:"类型",l_da:"A端 / 漏斗口径",l_db:"B端 / 出料口径",l_wall2:"壁厚 (mm)",c_grip:"添加防滑卡环",l_id:"内径 (mm)",l_od:"外径 (mm)",l_h2:"高度 (mm)",l_ch:"倒角 (mm)",l_cnt:"批量数量 (1–16)",c_flg:"带法兰阶梯轴套",l_cb_mode:"类型",l_cd:"线缆直径 (mm)",l_len:"长度 / 宽度",c_gus:"两侧加强筋",b_3mf:"🚀 导出 .3MF",l_col_a:"A端接口 (mm)",l_taper:"过渡锥长",l_col_b:"B端/出料口",l_fd:"法兰外径 (mm)",l_fh:"法兰高度 (mm)",l_sc:"螺丝孔径 (mm)",l_lega:"A边长 (mm)",l_legb:"B边长 (mm)",l_bw:"宽度 (mm)",l_thk:"厚度 (mm)",l_hl:"总长 (mm)",l_lw:"页片宽 (mm)",l_knk:"节数",l_clr:"间隙 (mm)"},
+  ja:{t_planet:"🪐 遊星歯車",t_pulley:"⛓️ GT2プーリー",t_rack:"📏 ラック歯車",t_bearing:"⭕ ベアリング",t_gear:"⚙️ 平歯車",t_knob:"🎛️ ローレットつまみ",t_clamp:"🔧 パイプクランプ",l_z1:"歯数 (Z1)",l_mod:"モジュール",l_bore:"軸穴径 Ø",l_btype:"軸穴形状",c_pair:"噛合ペア生成 (Z2)",l_z2:"歯車2 歯数",l_metric:"六角ナット/ボルト",l_ribs:"ローレット数",l_pod:"パイプ径 Ø",l_ears:"固定耳数",t_spring:"🌀 スプリング",t_hose:"🔌 アダプタ/漏斗",t_washer:"🔩 スペーサー",t_cable:"🪢 ケーブル保護",t_bracket:"📐 L字ブラケット",t_hinge:"🚪 一体ヒンジ",l_sp_mode:"バネ種別",l_w:"幅 / 外径 (mm)",l_h:"高さ (mm)",l_d:"奥行 (mm)",l_wall:"厚み (mm)",l_waves:"波数 / 巻数",l_hs_mode:"種別",l_da:"A側 / 口径",l_db:"B側 / 先端径",l_wall2:"壁厚 (mm)",c_grip:"グリップリング追加",l_id:"内径 (mm)",l_od:"外径 (mm)",l_h2:"高さ (mm)",l_ch:"面取り (mm)",l_cnt:"一括数量 (1–16)",c_flg:"フランジ付ブッシュ",l_cb_mode:"種別",l_cd:"ケーブル径 (mm)",l_len:"長さ / 幅",c_gus:"両側補強リブ",b_3mf:"🚀 .3MF 出力",l_col_a:"A側長 (mm)",l_taper:"テーパー長",l_col_b:"B側長 (mm)",l_fd:"フランジ径",l_fh:"フランジ厚",l_sc:"ネジ径 (mm)",l_lega:"辺A (mm)",l_legb:"辺B (mm)",l_bw:"幅 (mm)",l_thk:"厚み (mm)",l_hl:"全長 (mm)",l_lw:"羽根幅 (mm)",l_knk:"ナックル数",l_clr:"クリアランス"}
 };
 
 let activeTab = "spring";
@@ -1231,9 +1813,25 @@ function triggerDownload(filename, b64Data, mime) {
   } catch (e) {}
 }
 
+function syncPreviewCanvas() {
+  const cv = document.getElementById("bpCanvas");
+  if (!cv) return { W: 380, H: 175 };
+  const rect = cv.getBoundingClientRect();
+  const cssW = Math.max(260, Math.round(rect.width || 380));
+  const cssH = Math.max(150, Math.round(rect.height || 175));
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  if (cv.width !== Math.round(cssW * dpr) || cv.height !== Math.round(cssH * dpr)) {
+    cv.width = Math.round(cssW * dpr);
+    cv.height = Math.round(cssH * dpr);
+  }
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { W: cssW, H: cssH };
+}
+
 function drawBlueprint() {
   const cv = document.getElementById("bpCanvas"), ctx = cv.getContext("2d");
-  const W = cv.width, H = cv.height;
+  const { W, H } = syncPreviewCanvas();
   ctx.clearRect(0, 0, W, H);
   // Subtle blueprint grid
   ctx.strokeStyle = "rgba(56,189,248,0.09)"; ctx.lineWidth = 1;
@@ -1334,7 +1932,7 @@ function drawBlueprint() {
     }
     document.getElementById("bpTitle").textContent = "Reinforced L-Bracket";
     document.getElementById("bpDim").textContent = la + "×" + lb + "×" + document.getElementById("br_w").value + " mm";
-  } else {
+  } else if (activeTab === "hinge") {
     const ln = Number(document.getElementById("hg_l").value || 54), lw = Number(document.getElementById("hg_w").value || 20), nk = Number(document.getElementById("hg_k").value || 5);
     const rh = Math.min(H - 32, 130), rw = Math.min(W - 80, (lw * 2 + 12) * (rh / Math.max(20, ln)));
     const rx = (W - rw) / 2, ry = (H - rh) / 2;
@@ -1347,6 +1945,84 @@ function drawBlueprint() {
     }
     document.getElementById("bpTitle").textContent = "Print-in-Place Hinge (" + nk + " knuckles)";
     document.getElementById("bpDim").textContent = ln + "×" + (lw * 2) + " mm · clr " + document.getElementById("hg_c").value + "mm";
+  } else if (activeTab === "gear") {
+    const z1 = +document.getElementById("gr_z1").value, m = +document.getElementById("gr_m").value, pair = document.getElementById("gr_pair").checked, z2 = +document.getElementById("gr_z2").value;
+    ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(pair ? W*0.36 : W*0.5, H*0.5, 42, 0, Math.PI*2); ctx.stroke();
+    if (pair) { ctx.strokeStyle = "#facc15"; ctx.beginPath(); ctx.arc(W*0.66, H*0.5, 28, 0, Math.PI*2); ctx.stroke(); }
+    document.getElementById("bpTitle").textContent = pair ? ("Meshed Gear Pair Z" + z1 + " + Z" + z2) : ("Spur Gear Z" + z1);
+    document.getElementById("bpDim").textContent = "M" + m + " · Pitch Ø " + (z1*m).toFixed(1) + " mm";
+  } else if (activeTab === "knob") {
+    ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(W*0.5, H*0.5, 46, 0, Math.PI*2); ctx.stroke();
+    ctx.strokeStyle = "#facc15"; ctx.beginPath();
+    for (let i=0;i<6;i++){ const a=i*Math.PI/3; const x=W*0.5+16*Math.cos(a), y=H*0.5+16*Math.sin(a); i?ctx.lineTo(x,y):ctx.moveTo(x,y); }
+    ctx.closePath(); ctx.stroke();
+    document.getElementById("bpTitle").textContent = "Knurled Thumbscrew Knob (" + document.getElementById("kn_m").value + ")";
+    document.getElementById("bpDim").textContent = "Ø " + document.getElementById("kn_od").value + " × " + document.getElementById("kn_h").value + " mm";
+  } else if (activeTab === "clamp") {
+    ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(W*0.5, H*0.5, 34, -0.6, Math.PI + 0.6); ctx.stroke();
+    document.getElementById("bpTitle").textContent = "Pipe / Cable Clamp (" + document.getElementById("cl_e").value + "-Ear)";
+    document.getElementById("bpDim").textContent = "Pipe Ø " + document.getElementById("cl_d").value + " mm · H " + document.getElementById("cl_h").value + " mm";
+  } else if (activeTab === "planetary") {
+    const zs = +document.getElementById("pl_zs").value, zp = +document.getElementById("pl_zp").value, np = +document.getElementById("pl_cnt").value, m = +document.getElementById("pl_m").value;
+    const zr = zs + 2 * zp, ratio = (1 + zr / Math.max(1, zs)).toFixed(2);
+    const R = Math.min(W, H) * 0.39;
+    ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(W*0.5, H*0.5, R, 0, Math.PI*2); ctx.stroke();
+    const rSun = R * (zs / Math.max(1, zr)) * 0.9;
+    const rPl = R * (zp / Math.max(1, zr)) * 0.9;
+    ctx.strokeStyle = "#facc15"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(W*0.5, H*0.5, rSun, 0, Math.PI*2); ctx.stroke();
+    const rOrb = rSun + rPl + 2;
+    ctx.strokeStyle = "#34d399";
+    for (let k = 0; k < np; k++) {
+      const a = 2 * Math.PI * k / np;
+      ctx.beginPath(); ctx.arc(W*0.5 + rOrb*Math.cos(a), H*0.5 + rOrb*Math.sin(a), rPl, 0, Math.PI*2); ctx.stroke();
+    }
+    document.getElementById("bpTitle").textContent = "PIP Planetary (" + np + "× Planets · Ratio " + ratio + ":1)";
+    document.getElementById("bpDim").textContent = "Sun Z" + zs + " · Pl Z" + zp + " · Ring Z" + zr + " · M" + m;
+  } else if (activeTab === "pulley") {
+    const prof = document.getElementById("pu_prof").value, z = +document.getElementById("pu_z").value, bd = +document.getElementById("pu_bd").value;
+    const pitch = prof === "GT2" ? 2.0 : (prof === "HTD3M" ? 3.0 : 5.0);
+    const pd = (z * pitch / Math.PI).toFixed(1);
+    const R = Math.min(W, H) * 0.36;
+    ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.arc(W*0.5, H*0.5, R, 0, Math.PI*2); ctx.stroke();
+    ctx.strokeStyle = "#facc15"; ctx.setLineDash([4, 3]);
+    ctx.beginPath(); ctx.arc(W*0.5, H*0.5, R * 0.82, 0, Math.PI*2); ctx.stroke(); ctx.setLineDash([]);
+    ctx.strokeStyle = "#94a3b8";
+    ctx.beginPath(); ctx.arc(W*0.5, H*0.5, Math.max(8, R * 0.25), 0, Math.PI*2); ctx.stroke();
+    document.getElementById("bpTitle").textContent = prof + " Timing Pulley (Z" + z + ")";
+    document.getElementById("bpDim").textContent = "Pitch Ø " + pd + " mm · Bore Ø " + bd + " mm";
+  } else if (activeTab === "rack") {
+    const rt = +document.getElementById("rk_rt").value, pt = +document.getElementById("rk_pt").value, m = +document.getElementById("rk_m").value, inc = document.getElementById("rk_inc").checked;
+    const rw = Math.min(W - 60, 260), x0 = (W - rw) * 0.5, y0 = H * 0.72;
+    ctx.fillStyle = "rgba(56,189,248,0.18)"; ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 2;
+    ctx.fillRect(x0, y0, rw, 18); ctx.strokeRect(x0, y0, rw, 18);
+    const step = rw / Math.min(16, Math.max(6, rt));
+    for (let i = 0; i < Math.min(16, Math.max(6, rt)); i++) {
+      ctx.strokeRect(x0 + i*step + step*0.2, y0 - 8, step*0.6, 8);
+    }
+    if (inc) {
+      ctx.strokeStyle = "#facc15"; ctx.beginPath(); ctx.arc(W*0.5, y0 - 38, 26, 0, Math.PI*2); ctx.stroke();
+    }
+    document.getElementById("bpTitle").textContent = inc ? ("Rack Z" + rt + " + Pinion Z" + pt) : ("Linear Rack Z" + rt);
+    document.getElementById("bpDim").textContent = "M" + m + " · Length " + (rt * Math.PI * m).toFixed(1) + " mm";
+  } else if (activeTab === "bearing") {
+    const od = +document.getElementById("bg_od").value, id = +document.getElementById("bg_id").value, nr = +document.getElementById("bg_n").value;
+    const R = Math.min(W, H) * 0.39, rI = Math.max(10, R * (id / Math.max(id + 4, od))), rMid = (R + rI) * 0.5, rRol = Math.max(5, (R - rI) * 0.27);
+    ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(W*0.5, H*0.5, R, 0, Math.PI*2); ctx.stroke();
+    ctx.beginPath(); ctx.arc(W*0.5, H*0.5, rI, 0, Math.PI*2); ctx.stroke();
+    ctx.strokeStyle = "#facc15"; ctx.lineWidth = 2;
+    for (let k = 0; k < nr; k++) {
+      const a = 2 * Math.PI * k / nr;
+      ctx.beginPath(); ctx.arc(W*0.5 + rMid*Math.cos(a), H*0.5 + rMid*Math.sin(a), rRol, 0, Math.PI*2); ctx.stroke();
+    }
+    document.getElementById("bpTitle").textContent = "PIP Roller Bearing (" + nr + "× Rollers)";
+    document.getElementById("bpDim").textContent = "OD Ø" + od + " × ID Ø" + id + " × H" + document.getElementById("bg_h").value + " mm";
   }
 }
 
@@ -1366,6 +2042,13 @@ function collectPayload(fmt) {
   if (activeTab === "washer") return Object.assign(base, { inner_dia_mm: +document.getElementById("ws_id").value, outer_dia_mm: +document.getElementById("ws_od").value, height_mm: +document.getElementById("ws_h").value, chamfer_mm: +document.getElementById("ws_ch").value, count: +document.getElementById("ws_cnt").value, flanged: document.getElementById("ws_flg").checked, flange_dia_mm: +document.getElementById("ws_fd").value, flange_h_mm: +document.getElementById("ws_fh").value });
   if (activeTab === "cable") return Object.assign(base, { mode: document.getElementById("cb_mode").value, cable_dia_mm: +document.getElementById("cb_d").value, length_mm: +document.getElementById("cb_l").value, wall_mm: +document.getElementById("cb_w").value, screw_dia_mm: +document.getElementById("cb_sd").value });
   if (activeTab === "bracket") return Object.assign(base, { leg_a_mm: +document.getElementById("br_a").value, leg_b_mm: +document.getElementById("br_b").value, width_mm: +document.getElementById("br_w").value, thick_mm: +document.getElementById("br_t").value, screw_dia_mm: +document.getElementById("br_sd").value, gussets: document.getElementById("br_gus").checked });
+  if (activeTab === "gear") return Object.assign(base, { teeth: +document.getElementById("gr_z1").value, module_mm: +document.getElementById("gr_m").value, thick_mm: +document.getElementById("gr_t").value, bore_dia_mm: +document.getElementById("gr_bd").value, bore_type: document.getElementById("gr_bt").value, pair_mode: document.getElementById("gr_pair").checked, teeth2: +document.getElementById("gr_z2").value });
+  if (activeTab === "knob") return Object.assign(base, { metric_size: document.getElementById("kn_m").value, outer_dia_mm: +document.getElementById("kn_od").value, height_mm: +document.getElementById("kn_h").value, ribs: +document.getElementById("kn_r").value });
+  if (activeTab === "clamp") return Object.assign(base, { pipe_dia_mm: +document.getElementById("cl_d").value, wall_mm: +document.getElementById("cl_w").value, height_mm: +document.getElementById("cl_h").value, screw_dia_mm: +document.getElementById("cl_sd").value, ears: +document.getElementById("cl_e").value });
+  if (activeTab === "planetary") return Object.assign(base, { sun_teeth: +document.getElementById("pl_zs").value, planet_teeth: +document.getElementById("pl_zp").value, num_planets: +document.getElementById("pl_cnt").value, module_mm: +document.getElementById("pl_m").value, thick_mm: +document.getElementById("pl_t").value, clearance_mm: +document.getElementById("pl_c").value, bore_dia_mm: +document.getElementById("pl_bd").value });
+  if (activeTab === "pulley") return Object.assign(base, { belt_profile: document.getElementById("pu_prof").value, teeth: +document.getElementById("pu_z").value, belt_width_mm: +document.getElementById("pu_bw").value, bore_dia_mm: +document.getElementById("pu_bd").value, bore_type: document.getElementById("pu_bt").value, flanges: document.getElementById("pu_flg").checked, hub_height_mm: +document.getElementById("pu_hub").value });
+  if (activeTab === "rack") return Object.assign(base, { rack_teeth: +document.getElementById("rk_rt").value, pinion_teeth: +document.getElementById("rk_pt").value, module_mm: +document.getElementById("rk_m").value, thick_mm: +document.getElementById("rk_t").value, rack_back_mm: +document.getElementById("rk_bk").value, bore_dia_mm: +document.getElementById("rk_bd").value, include_pinion: document.getElementById("rk_inc").checked });
+  if (activeTab === "bearing") return Object.assign(base, { outer_dia_mm: +document.getElementById("bg_od").value, inner_dia_mm: +document.getElementById("bg_id").value, height_mm: +document.getElementById("bg_h").value, num_rollers: +document.getElementById("bg_n").value, clearance_mm: +document.getElementById("bg_c").value });
   return Object.assign(base, { length_mm: +document.getElementById("hg_l").value, leaf_w_mm: +document.getElementById("hg_w").value, thick_mm: +document.getElementById("hg_t").value, knuckles: +document.getElementById("hg_k").value, clearance_mm: +document.getElementById("hg_c").value, screw_dia_mm: +document.getElementById("hg_sd").value });
 }
 
@@ -1404,6 +2087,11 @@ document.getElementById("btnStl").onclick = () => { setStatus("Building binary .
   document.getElementById("langSel").value = resolveLang(l);
   applyLang(l);
   syncSubUI();
+  window.addEventListener("resize", drawBlueprint);
+  if (typeof ResizeObserver !== "undefined") {
+    const cv = document.getElementById("bpCanvas");
+    if (cv) new ResizeObserver(() => drawBlueprint()).observe(cv);
+  }
 })();
 </script>
 </body>
@@ -1472,6 +2160,48 @@ class MechanicalPartsController:
                 parts, meta = MechanicalPartsEngine.build_l_bracket(
                     float(data.get("leg_a_mm", 45)), float(data.get("leg_b_mm", 45)), float(data.get("width_mm", 24)),
                     float(data.get("thick_mm", 4.5)), float(data.get("screw_dia_mm", 4.4)), bool(data.get("gussets", True)),
+                )
+            elif studio == "gear":
+                parts, meta = MechanicalPartsEngine.build_spur_gear(
+                    int(data.get("teeth", 20)), float(data.get("module_mm", 2.0)), float(data.get("thick_mm", 8.0)),
+                    float(data.get("bore_dia_mm", 6.0)), str(data.get("bore_type", "round")),
+                    bool(data.get("pair_mode", True)), int(data.get("teeth2", 12)),
+                )
+            elif studio == "knob":
+                parts, meta = MechanicalPartsEngine.build_knurled_knob(
+                    float(data.get("outer_dia_mm", 28.0)), float(data.get("height_mm", 14.0)),
+                    str(data.get("metric_size", "M6")), int(data.get("ribs", 16)),
+                )
+            elif studio == "clamp":
+                parts, meta = MechanicalPartsEngine.build_pipe_clamp(
+                    float(data.get("pipe_dia_mm", 20.0)), float(data.get("wall_mm", 3.2)),
+                    float(data.get("height_mm", 14.0)), float(data.get("screw_dia_mm", 4.4)), int(data.get("ears", 2)),
+                )
+            elif studio == "planetary":
+                parts, meta = MechanicalPartsEngine.build_planetary_gear(
+                    int(data.get("sun_teeth", 12)), int(data.get("planet_teeth", 9)), int(data.get("num_planets", 3)),
+                    float(data.get("module_mm", 1.8)), float(data.get("thick_mm", 10.0)),
+                    float(data.get("clearance_mm", 0.30)), float(data.get("bore_dia_mm", 6.0)),
+                )
+            elif studio == "pulley":
+                parts, meta = MechanicalPartsEngine.build_timing_pulley(
+                    str(data.get("belt_profile", "GT2")), int(data.get("teeth", 20)),
+                    float(data.get("belt_width_mm", 6.5)), float(data.get("bore_dia_mm", 5.0)),
+                    str(data.get("bore_type", "d_shaft")), bool(data.get("flanges", True)),
+                    float(data.get("hub_height_mm", 6.0)),
+                )
+            elif studio == "rack":
+                parts, meta = MechanicalPartsEngine.build_rack_pinion(
+                    int(data.get("rack_teeth", 16)), int(data.get("pinion_teeth", 14)),
+                    float(data.get("module_mm", 2.0)), float(data.get("thick_mm", 8.0)),
+                    float(data.get("rack_back_mm", 6.0)), float(data.get("bore_dia_mm", 5.0)),
+                    bool(data.get("include_pinion", True)),
+                )
+            elif studio == "bearing":
+                parts, meta = MechanicalPartsEngine.build_pip_bearing(
+                    float(data.get("outer_dia_mm", 22.0)), float(data.get("inner_dia_mm", 8.0)),
+                    float(data.get("height_mm", 7.0)), int(data.get("num_rollers", 8)),
+                    float(data.get("clearance_mm", 0.30)),
                 )
             else:
                 parts, meta = MechanicalPartsEngine.build_pip_hinge(
@@ -1567,6 +2297,8 @@ class OrcaMechPageCapability(_PagesBase):
     def get_ui(self) -> str:
         MechanicalPartsController._active_page_cap = self
         return MechanicalPartsController.render_html(self)
+    def get_html(self) -> str:
+        return self.get_ui()
     def on_message(self, payload: Any) -> None:
         d = json.loads(payload) if isinstance(payload, str) else (payload or {})
         MechanicalPartsController.handle_message(d, getattr(self, "post_message", lambda _m: None), cap=self)
@@ -1619,11 +2351,19 @@ def _run_self_test() -> None:
         ("P-Clip Cable Clamp", MechanicalPartsEngine.build_cable_relief("p_clip", 8.0, 26, 2.4, 4.2)),
         ("Reinforced L-Bracket", MechanicalPartsEngine.build_l_bracket(45, 45, 24, 4.5, 4.4, True)),
         ("Print-in-Place Hinge 5k", MechanicalPartsEngine.build_pip_hinge(54, 20, 4.2, 5, 0.35, 4.0)),
+        ("Spur Gear Pair Z20+Z12", MechanicalPartsEngine.build_spur_gear(20, 2.0, 8.0, 6.0, "d_shaft", True, 12)),
+        ("Knurled Knob M6 Hex", MechanicalPartsEngine.build_knurled_knob(28.0, 14.0, "M6", 16)),
+        ("Pipe Clamp 20mm 2-Ear", MechanicalPartsEngine.build_pipe_clamp(20.0, 3.2, 14.0, 4.4, 2)),
+        ("PIP Planetary Z12/Z9/Z30", MechanicalPartsEngine.build_planetary_gear(12, 9, 3, 1.8, 10.0, 0.30, 6.0)),
+        ("GT2 Timing Pulley Z20", MechanicalPartsEngine.build_timing_pulley("GT2", 20, 6.5, 5.0, "d_shaft", True, 6.0)),
+        ("Rack Z16 + Pinion Z14", MechanicalPartsEngine.build_rack_pinion(16, 14, 2.0, 8.0, 6.0, 5.0, True)),
+        ("PIP 608 Roller Bearing", MechanicalPartsEngine.build_pip_bearing(22.0, 8.0, 7.0, 8, 0.30)),
     ]
     for label, (parts, meta) in cases:
         raw = export_3mf_bytes(parts)
-        assert len(raw) > 400 and meta["triangles"] > 20
-        print(f"  [PASS] {label:28s} | {meta['triangles']:5d} tris | 3MF={len(raw):,} B")
+        oe = sum(mb.count_open_edges() for _, mb, _ in parts)
+        assert len(raw) > 400 and meta["triangles"] > 20 and oe == 0, f"{label} failed: oe={oe}"
+        print(f"  [PASS] {label:28s} | {meta['triangles']:5d} tris | {oe} open | 3MF={len(raw):,} B")
     h1, h2 = MechanicalPartsController.render_html(), MechanicalPartsController.render_config_ui()
     assert "__PLUGIN_VERSION__" not in h1 and "__PLUGIN_VERSION__" not in h2
     print(f"ALL {len(cases)} SELF-TESTS PASSED in {(time.perf_counter() - t0) * 1000:.1f} ms!")
