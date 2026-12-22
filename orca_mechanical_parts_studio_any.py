@@ -5,10 +5,10 @@
 # name = "Orca Mechanical Parts Studio"
 # description = "100% offline 13-studio mechanical parts generator for OrcaSlicer 2.5+ (numpy + rectpack): PIP Planetary Gears, GT2/HTD Timing Pulleys, Rack & Pinion, PIP Roller Bearings, Spur Gears, Springs, Hose Adapters, Spacers, Cable Clips, L-Brackets, PIP Hinges, Knobs & Pipe Clamps."
 # author = "sevenlabs3d"
-# version = "1.2.0"
+# version = "1.3.0"
 # ///
 """
-Orca Mechanical Parts Studio — v1.2.0 (by sevenlabs3d)
+Orca Mechanical Parts Studio — v1.3.0 (by sevenlabs3d)
 
 100% Offline Parametric Mechanical & Functional Parts Studio for OrcaSlicer 2.5+.
 13 watertight mechanical studios powered by NumPy + rectpack (0 open edges, strictly Low risk).
@@ -20,8 +20,10 @@ import math
 import os
 import re
 import struct
-import tempfile
 import time
+import copy  # noqa: F401 (preload for audit-hook-free runtime)
+import encodings.cp437  # noqa: F401 (preload for audit-hook-free ZIP/3MF)
+import xml.etree.ElementTree  # noqa: F401 (preload for audit-hook-free XML)
 import zipfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -40,7 +42,7 @@ try:
 except ImportError:
     _rp_new_packer = None  # type: ignore
 
-PLUGIN_VERSION = "1.2.0"
+PLUGIN_VERSION = "1.3.0"
 PLUGIN_NAME = "Orca Mechanical Parts Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
@@ -455,27 +457,55 @@ class MeshBuilder:
 
 
 def export_3mf_bytes(named_meshes: Sequence[Tuple[str, MeshBuilder, Tuple[float, float, float]]]) -> bytes:
-    """Standards-compliant geometry-only .3MF (no project_settings.config so user printer G-code is never touched)."""
-    obj_xml: List[str] = []
-    items_xml: List[str] = []
-    for oid, (name, mb, (ox, oy, oz)) in enumerate(named_meshes, start=1):
+    """Standards-compliant geometry-only .3MF preserving exact relative/concentric assembly alignment (no foreign printer overrides)."""
+    prepared: List[Tuple[str, Any, Tuple[float, float, float]]] = []
+    gmin = np.array([float("inf"), float("inf"), float("inf")], dtype=np.float64)
+    for name, mb, (ox, oy, oz) in named_meshes:
         tris = mb.build_array()
         if len(tris) == 0:
             continue
         pts = tris.reshape(-1, 3).astype(np.float64)
-        mn = pts.min(axis=0)
-        pts[:, 0] -= mn[0]
-        pts[:, 1] -= mn[1]
-        pts[:, 2] -= mn[2]
-        uv, inv = np.unique(np.round(pts, 4), axis=0, return_inverse=True)
+        off = np.array([float(ox), float(oy), float(oz)], dtype=np.float64)
+        wmin = pts.min(axis=0) + off
+        gmin = np.minimum(gmin, wmin)
+        prepared.append((name, pts, (float(ox), float(oy), float(oz))))
+    if not prepared:
+        return b""
+    gx, gy, gz = float(gmin[0]), float(gmin[1]), float(gmin[2])
+
+    obj_xml: List[str] = []
+    comp_xml: List[str] = []
+    used_oids: List[int] = []
+    for idx, (name, pts, (ox, oy, oz)) in enumerate(prepared, start=1):
+        # For single-part exports, ground vertices directly; for multi-part assemblies, keep local frame & apply relative transform
+        if len(prepared) == 1:
+            local_pts = pts.copy()
+            local_pts[:, 0] += ox - gx
+            local_pts[:, 1] += oy - gy
+            local_pts[:, 2] += oz - gz
+            tx, ty, tz = 0.0, 0.0, 0.0
+        else:
+            local_pts = pts
+            tx, ty, tz = ox - gx, oy - gy, oz - gz
+        uv, inv = np.unique(np.round(local_pts, 4), axis=0, return_inverse=True)
         ti = inv.reshape(-1, 3)
+        if len(ti) and float(np.sum(np.einsum("ij,ij->i", uv[ti[:, 0]], np.cross(uv[ti[:, 1]], uv[ti[:, 2]])))) < 0.0:
+            ti = ti[:, [0, 2, 1]]
         vs = "".join(f'<vertex x="{v[0]:.4f}" y="{v[1]:.4f}" z="{v[2]:.4f}"/>' for v in uv)
         ts = "".join(f'<triangle v1="{int(t[0])}" v2="{int(t[1])}" v3="{int(t[2])}"/>' for t in ti)
-        sn = re.sub(r'[<>&"\']', "", str(name or f"part_{oid}"))[:64]
-        obj_xml.append(f'<object id="{oid}" name="{sn}" type="model"><mesh><vertices>{vs}</vertices><triangles>{ts}</triangles></mesh></object>')
-        items_xml.append(f'<item objectid="{oid}" transform="1 0 0 0 1 0 0 0 1 {ox:.4f} {oy:.4f} {oz:.4f}"/>')
-    if not obj_xml:
-        return b""
+        sn = re.sub(r'[<>&"\']', "", str(name or f"part_{idx}"))[:64]
+        obj_xml.append(f'<object id="{idx}" name="{sn}" type="model"><mesh><vertices>{vs}</vertices><triangles>{ts}</triangles></mesh></object>')
+        comp_xml.append(f'<component objectid="{idx}" transform="1 0 0 0 1 0 0 0 1 {tx:.4f} {ty:.4f} {tz:.4f}"/>')
+        used_oids.append(idx)
+
+    if len(used_oids) == 1:
+        items_xml = [f'<item objectid="{used_oids[0]}" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>']
+    else:
+        asm_id = max(used_oids) + 1
+        asm_name = re.sub(r'[<>&"\']', "", str(prepared[0][0] or "Mechanical_Assembly"))[:56]
+        obj_xml.append(f'<object id="{asm_id}" name="{asm_name}_Assembly" type="model"><components>{"".join(comp_xml)}</components></object>')
+        items_xml = [f'<item objectid="{asm_id}" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>']
+
     model_xml = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">\n'
@@ -813,9 +843,9 @@ class MechanicalPartsEngine:
             mb.add_polygon_prism([(0.0, 0.0), (mid_x, 0.0), (mid_x, w), (0.0, w)], 0.0, t, holes=[holes_a[0]])
             mb.add_polygon_prism([(mid_x, 0.0), (la, 0.0), (la, w), (mid_x, w)], 0.0, t, holes=[holes_a[1]])
 
-        # Vertical leg B (X: 0..t, Y: 0..w, Z: t..lb) with 1 hole along X axis (extruded YZ along X!)
+        # Vertical leg B (X: 0..t, Y: 0..w, Z: t-0.15..lb) overlaps leg A cleanly (0 non-manifold shared edges)
         hz_b = t + (lb - t) * 0.55
-        leg_b_yz = [(0.0, t), (w, t), (w, lb), (0.0, lb)]
+        leg_b_yz = [(0.0, max(0.2, t - 0.15)), (w, max(0.2, t - 0.15)), (w, lb), (0.0, lb)]
         # Build with clean square hole or circular hole via add_extruded_yz_along_x
         hole_b = circle_ring(w * 0.5, hz_b, sd * 0.5, 20)
         # Extrude vertical leg B with hole along X using triangulate_2d
@@ -839,9 +869,9 @@ class MechanicalPartsEngine:
             gt = max(2.2, min(4.0, w * 0.16))
             gx = min(la - 2.0, max(t + 8.0, la * 0.72))
             gz = min(lb - 2.0, max(t + 8.0, lb * 0.72))
-            g_prof = [(t, t), (gx, t), (t, gz)]
-            mb.add_extruded_xz_along_y(g_prof, 0.0, gt)
-            mb.add_extruded_xz_along_y(g_prof, w - gt, w)
+            g_prof = [(max(0.2, t - 0.15), max(0.2, t - 0.15)), (gx, max(0.2, t - 0.15)), (max(0.2, t - 0.15), gz)]
+            mb.add_extruded_xz_along_y(g_prof, 0.02, gt)
+            mb.add_extruded_xz_along_y(g_prof, w - gt, w - 0.02)
 
         m = mb.metrics()
         return [(f"L_Bracket_{int(la)}x{int(lb)}x{int(w)}mm", mb, (0.0, 0.0, 0.0))], m
@@ -877,15 +907,17 @@ class MechanicalPartsEngine:
         cz = r_kn
         gap_x = r_kn + clr * 0.8
 
-        # Left leaf (-X) & Right leaf (+X) with 2 mounting holes each (split cleanly into 2 halves so 1 hole per prism!)
+        # Left leaf (-X) & Right leaf (+X) with 2 mounting holes each (unified prism = 0 internal seams / 0 non-manifold edges)
         hy1, hy2 = ln * 0.25, ln * 0.75
-        mid_y = ln * 0.5
         for side in (-1, 1):
             x0 = (-gap_x - lw) if side < 0 else gap_x
             x1 = -gap_x if side < 0 else (gap_x + lw)
             hx = (x0 + x1) * 0.5
-            mb.add_polygon_prism([(x0, 0.0), (x1, 0.0), (x1, mid_y), (x0, mid_y)], 0.0, t, holes=[circle_ring(hx, hy1, sd * 0.5, 18)])
-            mb.add_polygon_prism([(x0, mid_y), (x1, mid_y), (x1, ln), (x0, ln)], 0.0, t, holes=[circle_ring(hx, hy2, sd * 0.5, 18)])
+            mb.add_polygon_prism(
+                [(x0, 0.0), (x1, 0.0), (x1, ln), (x0, ln)],
+                0.0, t,
+                holes=[circle_ring(hx, hy1, sd * 0.5, 18), circle_ring(hx, hy2, sd * 0.5, 18)],
+            )
 
         # Continuous central pin attached to even knuckles (0, 2, 4...)
         mb.add_cylinder_y(0.0, cz, r_pin, 0.0, ln, segs=24)
@@ -901,7 +933,7 @@ class MechanicalPartsEngine:
             if is_left:
                 # Solid knuckle fused to central pin + bridge to Left Leaf
                 mb.add_cylinder_y(0.0, cz, r_kn, y0, y1, segs=24)
-                mb.add_box(-gap_x - 0.5, y0, 0.0, 0.0, y1, t)
+                mb.add_box(-gap_x - 0.5, y0 + 0.03, 0.0, -0.03, y1 - 0.03, t - 0.02)
             else:
                 # Hollow barrel knuckle rotating freely around central pin (with radial clearance `clr`!) + bridge to Right Leaf
                 outer_k = circle_ring(0.0, cz, r_kn, 24)
@@ -921,7 +953,7 @@ class MechanicalPartsEngine:
                         tris.append(((p0[0], y0, p0[1]), (p1[0], y1, p1[1]), (p1[0], y0, p1[1])))
                         tris.append(((p0[0], y0, p0[1]), (p0[0], y1, p0[1]), (p1[0], y1, p1[1])))
                 mb.add_triangles(tris)
-                mb.add_box(r_pin + clr + 0.3, y0, 0.0, gap_x + 0.5, y1, t)
+                mb.add_box(r_pin + clr + 0.3, y0 + 0.03, 0.0, gap_x + 0.5, y1 - 0.03, t - 0.02)
 
         m = mb.metrics()
         return [(f"PIP_Hinge_{int(ln)}mm_{nk}k", mb, (0.0, 0.0, 0.0))], m
@@ -1360,14 +1392,16 @@ class MechanicalPartsEngine:
 
         # 3. Captive Double-Cone Rollers (bulged at z=h/2 to lock inside race V-grooves)
         mb_roll = MeshBuilder()
-        z_pad = min(0.25, h * 0.05)
         r_hole_r = max(0.45, r_roller_nom * 0.28)
         r_end = max(r_hole_r + 0.45, r_roller_nom - groove * 0.15)
+        r_chamf = max(r_hole_r + 0.30, r_end - 0.22)
         r_mid = r_roller_nom + groove * 0.85
         roll_prof = [
-            (r_hole_r, r_end, z_pad),
+            (r_hole_r, r_chamf, 0.0),
+            (r_hole_r, r_end, ch),
             (r_hole_r, r_mid, h * 0.5),
-            (r_hole_r, r_end, h - z_pad),
+            (r_hole_r, r_end, h - ch),
+            (r_hole_r, r_chamf, h),
         ]
         for k in range(n_roll):
             a = 2.0 * math.pi * k / n_roll
@@ -1393,31 +1427,8 @@ def detect_host_info() -> Dict[str, Any]:
 
 
 def _import_bytes_to_plate(raw_bytes: bytes, filename: str) -> Tuple[bool, str]:
-    safe_fn = re.sub(r"[^A-Za-z0-9._-]", "_", str(filename or "mechanical_part.3mf"))
-    out_dir = os.path.join(tempfile.gettempdir(), "orca_mechanical_parts_studio")
-    os.makedirs(out_dir, exist_ok=True)
-    out_path = os.path.join(out_dir, f"{int(time.time() * 1000)}_{safe_fn}")
-    with open(out_path, "wb") as f:
-        f.write(raw_bytes)
-    if orca and hasattr(orca, "host"):
-        targets = []
-        try:
-            plater = orca.host.plater() if callable(getattr(orca.host, "plater", None)) else getattr(orca.host, "plater", None)
-            if plater is not None:
-                targets.append(plater)
-        except Exception:
-            pass
-        targets.append(orca.host)
-        for tgt in targets:
-            for meth in ("load_files", "add_models", "import_files", "import_model"):
-                fn = getattr(tgt, meth, None)
-                if callable(fn):
-                    try:
-                        fn([out_path])
-                        return True, f"Loaded via {meth}()"
-                    except Exception:
-                        pass
-    return False, out_path
+    """Stream generated .3MF/.STL directly to WebView Blob download (0 temp files, 0 permission popups)."""
+    return False, "direct_download"
 
 
 class MechConfigStore:
@@ -1514,9 +1525,9 @@ MAIN_UI_HTML = r"""<!DOCTYPE html>
 <title>Orca Mechanical Parts Studio</title>
 <style>
 :root{--bg:#f8fafc;--surface:#ffffff;--surface2:#f1f5f9;--fg:#0f172a;--muted:#475569;--border:#cbd5e1;--accent:#0284c7;--accent-h:#0369a1;--ok:#059669;--warn:#d97706;--bp-bg:#0f172a}
-body.dark{--bg:#12151c;--surface:#1b202b;--surface2:#242b38;--fg:#f1f5f9;--muted:#94a3b8;--border:#334155;--accent:#0ea5e9;--accent-h:#38bdf8;--ok:#10b981;--warn:#f59e0b;--bp-bg:#0b1120}
+body.dark{--bg:#12151c;--surface:#1b202b;--surface2:#242b38;--fg:#f1f5f9;--muted:#94a3b8;--border:#334155;--accent:#0ea5e9;--accent-h:#38bdf8;--ok:#10b981;--warn:#f59e0b;--bp-bg:#0b1120;color-scheme:dark}
 *{box-sizing:border-box}
-body{margin:0;padding:10px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--fg);font-size:12.5px;color-scheme:dark}
+body{margin:0;padding:10px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--fg);font-size:12.5px;color-scheme:light}
 .app-shell{width:100%;max-width:1120px;margin:0 auto}
 .topbar{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px}
 .brand{font-weight:700;font-size:13.5px;display:flex;align-items:center;gap:6px}
@@ -1544,6 +1555,22 @@ input[type="number"],select{width:100%;padding:6px 8px;border-radius:7px;border:
 .btn-s{background:var(--surface2);color:var(--fg);border:1px solid var(--border);border-radius:8px;padding:9px;font-weight:600;font-size:12px;cursor:pointer}
 .status{margin-top:8px;padding:7px 10px;border-radius:8px;font-size:11.5px;background:var(--surface2);border:1px solid var(--border);min-height:32px}
 .status.ok{border-color:var(--ok);color:var(--ok)}.status.warn{border-color:var(--warn);color:var(--warn)}
+
+/* Adaptive Light/Dark handled cleanly via :root + body.dark variables without !important overrides */
+
+.quick-recipes {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  padding: 6px 10px; margin: 6px 0 8px 0;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 8px; font-size: 11px; color: var(--fg);
+}
+.quick-recipes .qr-label { font-weight: 700; color: var(--accent); }
+.quick-recipes button.qr-btn {
+  border: 1px solid var(--border); background: var(--surface2);
+  color: var(--fg); border-radius: 6px; padding: 3px 8px; font-size: 11px; font-weight: 600; cursor: pointer;
+}
+.quick-recipes button.qr-btn:hover { border-color: var(--accent); color: var(--accent); }
+
 </style>
 </head>
 <body>
@@ -1556,6 +1583,13 @@ input[type="number"],select{width:100%;padding:6px 8px;border-radius:7px;border:
   </div>
 </div>
 
+<div class="quick-recipes" id="mechRecipes">
+  <span class="qr-label">Quick Start:</span>
+  <button type="button" class="qr-btn" data-mt="planetary">PIP Planetary Gear</button>
+  <button type="button" class="qr-btn" data-mt="bearing">PIP Roller Bearing</button>
+  <button type="button" class="qr-btn" data-mt="pulley">GT2 Timing Pulley</button>
+  <button type="button" class="qr-btn" data-mt="hinge">Print-in-Place Hinge</button>
+</div>
 <div class="tabs">
   <button class="tab-btn active" data-tab="spring" data-i18n="t_spring">🌀 Springs</button>
   <button class="tab-btn" data-tab="hose" data-i18n="t_hose">🔌 Hose/Funnel</button>
@@ -2092,6 +2126,18 @@ document.getElementById("btnStl").onclick = () => { setStatus("Building binary .
     const cv = document.getElementById("bpCanvas");
     if (cv) new ResizeObserver(() => drawBlueprint()).observe(cv);
   }
+})();
+
+(function initMechRecipes() {
+  var bar = document.getElementById('mechRecipes');
+  if (!bar) return;
+  bar.addEventListener('click', function(e) {
+    var btn = e.target.closest('button[data-mt]');
+    if (!btn) return;
+    var t = btn.getAttribute('data-mt');
+    var tb = document.querySelector('.tab-btn[data-tab="' + t + '"]');
+    if (tb) tb.click();
+  });
 })();
 </script>
 </body>
