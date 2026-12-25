@@ -22,7 +22,7 @@ Design and export 13 watertight, print-ready mechanical and functional parts dir
 - **Exact Concentric 3MF Assemblies:** Multi-part studios export as locked `.3MF` component assemblies so concentric gears, bearing races, and meshed pairs stay aligned on your build plate without touching your printer profile.
 - **Adaptive Light & Dark Theme + Multilingual UI:** Follows OrcaSlicer's Light/Dark theme automatically (with manual override) and supports 6 languages.
 
-## What's New in v1.3.0
+## What's New in v1.3.1
 
 - **Fixed Concentric & Multi-Part 3MF Assembly Alignment:** Planetary gears, 608 roller bearings, spur gear pairs, and rack-and-pinion sets now export as locked `.3MF` component assemblies with exact concentric/meshed coordinates.
 - **Zero Non-Manifold Edges Across All 13 Studios:** Unified Print-in-Place hinge leaves, reinforced L-bracket joints, and chamfered bed-grounded bearing rollers (17/17 watertight checks pass with 0 open edges and 0 non-manifold edges).

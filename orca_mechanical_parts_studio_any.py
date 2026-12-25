@@ -1,17 +1,17 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["numpy", "rectpack"]
+# dependencies = ["numpy"]
 # [tool.orcaslicer.plugin]
 # name = "Orca Mechanical Parts Studio"
-# description = "100% offline 13-studio mechanical parts generator for OrcaSlicer 2.5+ (numpy + rectpack): PIP Planetary Gears, GT2/HTD Timing Pulleys, Rack & Pinion, PIP Roller Bearings, Spur Gears, Springs, Hose Adapters, Spacers, Cable Clips, L-Brackets, PIP Hinges, Knobs & Pipe Clamps."
+# description = "100% offline 13-studio mechanical parts generator for OrcaSlicer 2.5+ (NumPy-only): PIP Planetary Gears, GT2/HTD Timing Pulleys, Rack & Pinion, PIP Roller Bearings, Spur Gears, Springs, Hose Adapters, Spacers, Cable Clips, L-Brackets, PIP Hinges, Knobs & Pipe Clamps."
 # author = "sevenlabs3d"
-# version = "1.3.0"
+# version = "1.3.1"
 # ///
 """
-Orca Mechanical Parts Studio — v1.3.0 (by sevenlabs3d)
+Orca Mechanical Parts Studio — v1.3.1 (by sevenlabs3d)
 
 100% Offline Parametric Mechanical & Functional Parts Studio for OrcaSlicer 2.5+.
-13 watertight mechanical studios powered by NumPy + rectpack (0 open edges, strictly Low risk).
+13 watertight mechanical studios powered by pure NumPy (0 open edges, strictly Low risk).
 """
 import base64
 import io
@@ -37,12 +37,8 @@ try:
 except ImportError:
     np = None
 
-try:
-    from rectpack import newPacker as _rp_new_packer  # type: ignore
-except ImportError:
-    _rp_new_packer = None  # type: ignore
 
-PLUGIN_VERSION = "1.3.0"
+PLUGIN_VERSION = "1.3.1"
 PLUGIN_NAME = "Orca Mechanical Parts Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
@@ -1808,7 +1804,7 @@ input[type="number"],select{width:100%;padding:6px 8px;border-radius:7px;border:
   <button class="btn-p" id="btn3mf" data-i18n="b_3mf">🚀 Export .3MF</button>
   <button class="btn-s" id="btnStl">STL</button>
 </div>
-<div id="statusBar" class="status">Ready · 100% offline 13-studio NumPy + rectpack engine.</div>
+<div id="statusBar" class="status">Ready · 100% offline 13-studio pure NumPy engine.</div>
 </div>
 
 <script>

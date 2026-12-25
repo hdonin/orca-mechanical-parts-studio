@@ -1,4 +1,4 @@
-# Orca Mechanical Parts Studio v1.3.0
+# Orca Mechanical Parts Studio v1.3.1
 
 100% offline 13-studio parametric mechanical & functional parts generator for **OrcaSlicer 2.5+**.
 
@@ -18,7 +18,7 @@
 12. **Knurled Thumbscrew Knobs** (M3–M8 captive hex nut)
 13. **Parametric Pipe Clamps** (1-ear / 2-ear)
 
-## What's New in v1.3.0
+## What's New in v1.3.1
 
 - Fixed concentric & multi-part `.3MF` assembly alignment (Planetary Gear, 608 Bearing, Spur Gear Pair, Rack & Pinion) using standard 3MF component assemblies.
 - Eliminated all non-manifold edges on Print-in-Place Hinges and Reinforced L-Brackets, and grounded chamfered bearing rollers at `Z = 0`.
